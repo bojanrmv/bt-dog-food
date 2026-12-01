@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use dog_food_core::mutate::{mutate, schemata, Level, Settings};
+use dog_food_core::mutate::{mutate, schemata, schemata_typed, Level, Settings};
 use dog_food_core::{Language, Mutant};
 
 #[test]
@@ -64,7 +64,9 @@ fn check(path: &Path) -> Vec<String> {
     failures
 }
 
-/// The file with every active mutant switched in must still parse.
+/// The file with every active mutant switched in must still parse: as it
+/// is written for any language, and as a TypeScript file is, with the copies
+/// that keep its types.
 fn switched_parses(
     path: &Path,
     source: &str,
@@ -72,8 +74,22 @@ fn switched_parses(
     mutants: &[Mutant],
 ) -> Vec<String> {
     let active: Vec<&Mutant> = mutants.iter().filter(|m| m.ignored.is_none()).collect();
-    let switched = schemata(source, language, &active, &|id| format!("isOn({id})"));
-    if reported_lines(&switched) != source.lines().count() {
+    let on = |id: usize| format!("isOn({id})");
+    let mut failures = parses(
+        path,
+        source,
+        language,
+        &schemata(source, language, &active, &on),
+    );
+    if matches!(language, Language::TypeScript | Language::Tsx) {
+        let typed = schemata_typed(source, language, &active, &on, true);
+        failures.extend(parses(path, source, language, &typed));
+    }
+    failures
+}
+
+fn parses(path: &Path, source: &str, language: Language, switched: &str) -> Vec<String> {
+    if reported_lines(switched) != source.lines().count() {
         return vec![format!(
             "{}: switching moved lines:\n{switched}",
             path.display()

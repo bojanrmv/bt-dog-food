@@ -14,7 +14,7 @@ mod rust;
 mod suppress;
 mod typescript;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use tree_sitter::Node;
@@ -582,6 +582,7 @@ pub fn schemata_probed(
         typed: false,
         probe: Some(probe),
         tails: HashSet::new(),
+        pins: HashMap::new(),
     };
     rewrite.render(0, source.len(), &sites)
 }
@@ -599,6 +600,12 @@ const PROBED: usize = 3;
 /// end returns `undefined` too, but would add `undefined` to the return type
 /// the function's callers infer, which an Angular template checks even in a
 /// file whose own errors are off.
+///
+/// A switch also changes types by where it is: `c ? a : b` no longer narrows
+/// `a` once `c` is itself a switch, so the function it is in would return a
+/// wider type with no mutant on. A function whose return type is inferred
+/// therefore keeps an untouched copy of its body that gives the type and
+/// never runs (see [`pins`]).
 pub fn schemata_typed(
     source: &str,
     language: Language,
@@ -608,6 +615,15 @@ pub fn schemata_typed(
 ) -> String {
     let mut sites: Vec<(usize, usize)> =
         mutants.iter().map(|m| (m.site_start, m.site_end)).collect();
+    let (tails, pins) = if typed {
+        (
+            tails(source, language, mutants),
+            pins(source, language, &sites),
+        )
+    } else {
+        (HashSet::new(), HashMap::new())
+    };
+    sites.extend(pins.keys());
     sites.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
     sites.dedup();
     let blank = without_comments(source, language);
@@ -619,13 +635,171 @@ pub fn schemata_typed(
         csharp: language == Language::CSharp,
         typed,
         probe: None,
-        tails: if typed {
-            tails(source, language, mutants)
-        } else {
-            HashSet::new()
-        },
+        tails,
+        pins,
     };
     rewrite.render(0, source.len(), &sites)
+}
+
+/// The name of the function, in the helper every mutated TypeScript file
+/// gets, that is always true: the copy of a body that runs is on its side.
+pub const TYPED_SWITCH: &str = "__dgfRuns";
+
+/// A function body that keeps its type (see [`pins`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pin {
+    /// A block; else the expression an arrow function returns.
+    block: bool,
+    is_async: bool,
+}
+
+/// The bodies of the TypeScript functions that get a copy of themselves for
+/// their type, by where they are: a function with a site of `sites` in it
+/// whose return type is inferred, the outermost such one. The body becomes
+///
+/// ```text
+/// {return (__dgfRuns() ? (() => {body with switches})() as never : (() => {body})());}
+/// ```
+///
+/// (or, for an arrow's expression, `(__dgfRuns() ? (switched) as never :
+/// (original))`): the first side is what runs, and the second, which never
+/// does, is all the compiler takes the type from, with what the place
+/// expects of it. Not pinned: a function that says its return type, one that
+/// returns nothing, a constructor, a setter, a generator, and one that may
+/// get its type predicate (`x is T`) from the way its only `return` reads
+/// (see [`may_infer_predicate`]).
+fn pins(
+    source: &str,
+    language: Language,
+    sites: &[(usize, usize)],
+) -> HashMap<(usize, usize), Pin> {
+    let mut found = HashMap::new();
+    let Ok(tree) = crate::parse(source, language, "<memory>") else {
+        return found;
+    };
+    let src = source.as_bytes();
+    let mut open = vec![tree.root_node()];
+    while let Some(node) = open.pop() {
+        if let Some((body, pin)) = pin_of(node, src, sites) {
+            found.insert((body.start_byte(), body.end_byte()), pin);
+            continue;
+        }
+        let mut cursor = node.walk();
+        open.extend(node.children(&mut cursor));
+    }
+    found
+}
+
+/// The body of `node` and how to pin it, when `node` is a function to pin.
+fn pin_of<'t>(node: Node<'t>, src: &[u8], sites: &[(usize, usize)]) -> Option<(Node<'t>, Pin)> {
+    let body = inferred_body(node, src)?;
+    let has_site = sites
+        .iter()
+        .any(|&(start, end)| body.start_byte() <= start && end <= body.end_byte());
+    let pin = Pin {
+        block: body.kind() == "statement_block",
+        is_async: has_mark(node, "async"),
+    };
+    (has_site && can_pin(node, body, pin)).then_some((body, pin))
+}
+
+/// The body of a function that returns a value of a type the compiler
+/// infers: not one that says its return type, a constructor, a setter or a
+/// generator.
+fn inferred_body<'t>(node: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+    let inferred =
+        FUNCTIONS.contains(&node.kind()) && node.child_by_field_name("return_type").is_none();
+    let generator = node.kind().starts_with("generator") || has_mark(node, "*");
+    node.child_by_field_name("body")
+        .filter(|_| inferred && !generator && returns_values(node, src))
+}
+
+/// Whether `node` has a child of kind `mark`, such as `async` or `*`.
+fn has_mark(node: Node, mark: &str) -> bool {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).any(|c| c.kind() == mark);
+    found
+}
+
+/// Whether a copy of `body` can give `function` its type: it returns
+/// something, its `return` does not have to stay as written, and it goes on
+/// one line.
+fn can_pin(function: Node, body: Node, pin: Pin) -> bool {
+    let returns_nothing = pin.block && returns(body).is_empty();
+    !returns_nothing && !may_infer_predicate(function, body) && !holds_tagged_lines(body)
+}
+
+/// The `return` statements of `body` itself, not of the functions in it.
+fn returns(body: Node) -> Vec<Node> {
+    let mut found = Vec::new();
+    let mut open = vec![body];
+    while let Some(node) = open.pop() {
+        if node.kind() == "return_statement" {
+            found.push(node);
+        }
+        let mut cursor = node.walk();
+        open.extend(
+            node.children(&mut cursor)
+                .filter(|c| !FUNCTIONS.contains(&c.kind())),
+        );
+    }
+    found
+}
+
+/// Whether TypeScript may read a type predicate (`x is T`) off `function`:
+/// it has a parameter, and all it returns is one expression that can narrow
+/// one (a comparison, a call, a name, `!`). Such a function has to keep its
+/// `return` as it is.
+fn may_infer_predicate(function: Node, body: Node) -> bool {
+    takes_parameters(function)
+        && only_returned(body).is_some_and(|returned| {
+            matches!(
+                returned.kind(),
+                "binary_expression"
+                    | "unary_expression"
+                    | "call_expression"
+                    | "identifier"
+                    | "member_expression"
+                    | "non_null_expression"
+            )
+        })
+}
+
+/// Whether `function` has a parameter: `(a) => ...`, `a => ...`, `f(a) {}`.
+fn takes_parameters(function: Node) -> bool {
+    ["parameters", "parameter"].iter().any(|field| {
+        function
+            .child_by_field_name(field)
+            .is_some_and(|p| p.kind() != "formal_parameters" || p.named_child_count() > 0)
+    })
+}
+
+/// The one expression `body` returns, without parentheses around it: an
+/// arrow's expression, or what the only `return` of a block gives.
+fn only_returned(body: Node) -> Option<Node> {
+    let mut returned = if body.kind() == "statement_block" {
+        match returns(body).as_slice() {
+            [only] => only.named_child(0)?,
+            _ => return None,
+        }
+    } else {
+        body
+    };
+    while returned.kind() == "parenthesized_expression" {
+        returned = returned.named_child(0)?;
+    }
+    Some(returned)
+}
+
+/// A tagged template that spans lines cannot go on one line as it is.
+fn holds_tagged_lines(body: Node) -> bool {
+    let mut holds = false;
+    walk(body, &mut |n| {
+        holds |= n.kind() == "template_string"
+            && n.start_position().row != n.end_position().row
+            && is_tagged(n);
+    });
+    holds
 }
 
 /// The statement sites after which their function returns: its whole body,
@@ -889,10 +1063,16 @@ impl Rewrite<'_> {
             let line = position(self.source.as_bytes(), start).0;
             return format!("\n#line {line}\n{copy}\n#line {line}\n");
         }
-        copy.replace(TEMPLATE_CR, "")
-            .replace(TEMPLATE_LF, "\\n")
-            .replace(['\r', '\n'], " ")
+        one_line(&copy)
     }
+}
+
+/// A copy of TypeScript code (see `without_comments`) on one line: a line
+/// break in a template string becomes `\n`, any other a space.
+fn one_line(copy: &str) -> String {
+    copy.replace(TEMPLATE_CR, "")
+        .replace(TEMPLATE_LF, "\\n")
+        .replace(['\r', '\n'], " ")
 }
 
 struct Rewrite<'a> {
@@ -907,6 +1087,8 @@ struct Rewrite<'a> {
     probe: Option<&'a str>,
     /// TypeScript statement sites that end their function (see [`tails`]).
     tails: HashSet<(usize, usize)>,
+    /// TypeScript function bodies that keep their type (see [`pins`]).
+    pins: HashMap<(usize, usize), Pin>,
 }
 
 impl Rewrite<'_> {
@@ -938,8 +1120,27 @@ impl Rewrite<'_> {
         if let Some(class) = self.probe {
             text = self.probed(class, start, end, text);
         }
-        self.at(start, end)
-            .fold(text, |text, m| self.switched(m, start, end, text))
+        let text = self
+            .at(start, end)
+            .fold(text, |text, m| self.switched(m, start, end, text));
+        match self.pins.get(&(start, end)) {
+            Some(pin) => self.pinned(*pin, start, end, &text),
+            None => text,
+        }
+    }
+
+    /// The body at `start..end`, written as `text` with its switches, next
+    /// to a copy of the original on one line that gives its type.
+    fn pinned(&self, pin: Pin, start: usize, end: usize, text: &str) -> String {
+        let original = one_line(&self.blank[start..end]);
+        let function = if pin.is_async { "async () =>" } else { "() =>" };
+        if pin.block {
+            format!(
+                "{{return ({TYPED_SWITCH}() ? ({function} {text})() as never : ({function} {original})());}}"
+            )
+        } else {
+            format!("({TYPED_SWITCH}() ? ({text}) as never : ({original}))")
+        }
     }
 
     /// The mutants whose switch goes around `start..end`.
@@ -1016,6 +1217,102 @@ class K {
         // JavaScript has no types to keep.
         let plain = schemata(src, Language::TypeScript, &refs, &|id| format!("s{id}"));
         assert!(!plain.contains("return undefined as never"));
+    }
+
+    /// The TypeScript file `src` with every mutant switched in as `s<id>`.
+    fn typed(src: &str) -> String {
+        let found = mutate(src, Language::TypeScript, &Settings::default()).unwrap();
+        let refs: Vec<&Mutant> = found.mutants.iter().collect();
+        let text = schemata_typed(
+            src,
+            Language::TypeScript,
+            &refs,
+            &|id| format!("s{id}"),
+            true,
+        );
+        assert_eq!(text.lines().count(), src.lines().count(), "{text}");
+        let tree = crate::parse(&text, Language::TypeScript, "test").unwrap();
+        assert!(!tree.root_node().has_error(), "{text}");
+        text
+    }
+
+    #[test]
+    fn a_function_with_an_inferred_return_type_keeps_a_copy_of_its_body_for_the_type() {
+        // A switch in the test of `?:` stops it narrowing `read`: the copy
+        // on the other side is what the return type is taken from.
+        let src = "class Page {
+  plan = computed(() => {
+    const read = this.reading();
+    return read && read !== 'failed' ? read : null;
+  });
+  name = computed(() => this.first() ?? 'nobody');
+}
+";
+        let text = typed(src);
+        assert!(
+            text.contains("plan = computed(() => {return (__dgfRuns() ? (() => {if (s0) {"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "})() as never : (() => {     const read = this.reading();     return read && read !== 'failed' ? read : null;   })());}"
+            ),
+            "{text}"
+        );
+        // An arrow's expression needs no function around it.
+        assert!(
+            text.contains(") as never : (this.first() ?? 'nobody')))"),
+            "{text}"
+        );
+        assert!(text.contains("(() => (__dgfRuns() ? ("), "{text}");
+        // JavaScript has no types to keep.
+        let found = mutate(src, Language::TypeScript, &Settings::default()).unwrap();
+        let refs: Vec<&Mutant> = found.mutants.iter().collect();
+        let plain = schemata(src, Language::TypeScript, &refs, &|id| format!("s{id}"));
+        assert!(!plain.contains("__dgfRuns"), "{plain}");
+    }
+
+    #[test]
+    fn only_the_outermost_function_keeps_a_copy_and_an_async_one_awaits_it() {
+        let src = "export async function load(ids: string[]) {
+  if (ids.length === 0) { return []; }
+  const rows = await Promise.all(ids.map((id) => fetchRow(id + '!')));
+  return rows.filter((row) => row.on && row.kind === 'a');
+}
+";
+        let text = typed(src);
+        assert_eq!(text.matches("__dgfRuns()").count(), 1, "{text}");
+        assert!(
+            text.contains("{return (__dgfRuns() ? (async () => {"),
+            "{text}"
+        );
+        assert!(text.contains("})() as never : (async () => {"), "{text}");
+    }
+
+    #[test]
+    fn functions_whose_type_cannot_change_or_must_stay_as_written_keep_no_copy() {
+        for (why, src) in [
+            ("it says its type", "function f(a: number): number { if (a > 1) { return 1; } return a + 2; }\n"),
+            ("it returns nothing", "function f(a: number) { if (a > 1) { save(a + 1); } }\n"),
+            ("a constructor", "class C { constructor(a: number) { this.a = a > 1 ? a : 0; } }\n"),
+            ("a setter", "class C { set v(a: number) { this.a = a > 1 ? a : 0; } }\n"),
+            ("a generator", "function* f(a: number) { if (a > 1) { yield a + 1; } return a + 2; }\n"),
+            ("a generator method", "class C { *f(a: number) { if (a > 1) { yield a + 1; } return a + 2; } }\n"),
+            ("its return may be a type predicate", "const isBig = (a: number | null) => a !== null && a > 1;\n"),
+            ("its return may be a type predicate", "function isBig(a: number | null) { return a !== null && a > 1; }\n"),
+            ("a tagged template spanning lines", "function f(a: number) { if (a > 1) { return 1; } return String.raw`a\nb`.length + a; }\n"),
+        ] {
+            assert!(!typed(src).contains("__dgfRuns"), "{why}: {}", typed(src));
+        }
+        // With a parameter, a return that cannot narrow it is no predicate.
+        for src in [
+            "const pick = (a: string | null) => a && a !== 'x' ? a : null;\n",
+            "function pick(a: string | null) { return a && a !== 'x' ? a : null; }\n",
+            "function pick(a: number) { if (a > 1) { return 'big'; } return a > 0 ? 'small' : null; }\n",
+            "class C { get big() { return this.a > 1 && this.b; } }\n",
+        ] {
+            assert!(typed(src).contains("__dgfRuns() ?"), "{}", typed(src));
+        }
     }
 
     #[test]

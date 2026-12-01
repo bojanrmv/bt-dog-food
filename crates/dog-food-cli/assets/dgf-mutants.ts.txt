@@ -27,6 +27,11 @@ function __dgfIs(id: number): boolean {
   return s.active === id;
 }
 
+// Always true. A function whose return type is inferred runs the copy of its body on this side; the other copy only gives the type.
+function __dgfRuns(): boolean {
+  return true;
+}
+
 function __dgfLoad(g: any): any {
   let env: any = (g.process && g.process.env) || {};
   const fs: any = g.process && g.process.getBuiltinModule ? g.process.getBuiltinModule("fs") : undefined;
