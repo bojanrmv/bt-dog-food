@@ -119,6 +119,17 @@ impl Report {
         ));
     }
 
+    /// Adds to the scope that `tests` of the changed files are test code
+    /// that was not scanned: without it, no findings on a branch that
+    /// changed tests reads as no copies in them.
+    pub fn note_unscanned_tests(&mut self, tests: usize) {
+        if let Some(scope) = self.scope.as_mut().filter(|_| tests > 0) {
+            scope.push_str(&format!(
+                "; test code is not scanned without --tests ({tests} of the changed files)"
+            ));
+        }
+    }
+
     /// Names each class by its type and the functions its copies are in, and
     /// finds the project of each file with a copy. A second class in the same
     /// functions gets `-2`, and so on.

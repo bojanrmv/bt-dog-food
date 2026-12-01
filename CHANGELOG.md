@@ -9,6 +9,7 @@ Fixed:
 - `dgf mutate` on Angular: the options of a signal `input()`, `model()` or `output()` and the arguments of a query (`viewChild`, `contentChildren`) are no longer mutated. Angular reads them as written, and a mutant there stopped the build.
 - `dgf mutate` on Angular: one mutant that Angular's own build refuses no longer ends the run with nothing tested. The errors of `ng test`'s build (a template that no longer fits a type a mutant changed, `NG1010`, syntax the bundler does not take) are read like a compiler's: the mutants behind them are marked *did not compile* and the others are tested. In a workspace with several projects, a project whose build failed is no longer passed over in silence.
 - `dgf changes`, `dgf mutate --changes`, `dgf outline --changes` and `dgf coverage --changes`: a branch whose work arrived through merges (an integration branch that pull requests are merged into, or a branch compared with an older commit of itself) is no longer reported as `0 changed source files`. Only the files that came in when the branch merged its base again are left out.
+- `dgf dup --changes`: when changed files are test code, which is not scanned without `--tests`, the scope line says so and how many. A branch that only changed tests no longer reads as having no copies.
 
 ## 0.1.8
 

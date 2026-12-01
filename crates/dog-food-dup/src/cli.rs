@@ -194,6 +194,7 @@ fn run(args: &Args) -> Result<ExitCode, (u8, String)> {
         let at_base = at_base(changes, args, mode, &paths, settings)?;
         progress::done(format!("{} groups", at_base.len()));
         found.keep_changed(changes, Some(&at_base));
+        found.note_unscanned_tests(changes.unscanned_tests(args.tests));
     }
     assess(&mut found, args, &root)?;
     progress::finish();

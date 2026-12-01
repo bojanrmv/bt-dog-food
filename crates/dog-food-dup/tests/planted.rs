@@ -649,21 +649,27 @@ fn with_changes_only_the_groups_the_branch_added_are_reported() {
         return names.Count * limit;
 ";
     write(root, "New.cs", &pair(["NewA", "NewB"], other));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dgf-dup"))
-        .current_dir(root)
-        .args([
-            "--changes",
-            "--format",
-            "json",
-            "--min-tokens",
-            "30",
-            "--min-lines",
-            "4",
-        ])
-        .output()
-        .unwrap();
-    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    // ...and a copy group in test code, which is scanned only when asked.
+    write(root, "ShopTests.cs", &pair(["TestA", "TestB"], other));
+    let run = |more: &[&str]| -> serde_json::Value {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dgf-dup"))
+            .current_dir(root)
+            .args([
+                "--changes",
+                "--format",
+                "json",
+                "--min-tokens",
+                "30",
+                "--min-lines",
+                "4",
+            ])
+            .args(more)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let report = run(&[]);
     let files: Vec<&str> = report["classes"]
         .as_array()
         .unwrap()
@@ -677,6 +683,16 @@ fn with_changes_only_the_groups_the_branch_added_are_reported() {
     assert!(
         scope.contains("1 groups with a changed copy were at the base already"),
         "{scope}"
+    );
+    // The scope says that test code was left out, and how to scan it.
+    let left_out = "test code is not scanned without --tests (1 of the changed files)";
+    assert!(scope.contains(left_out), "{scope}");
+    let with_tests = run(&["--tests"]);
+    let scope = with_tests["scope"].as_str().unwrap();
+    assert!(!scope.contains("is not scanned"), "{scope}");
+    assert!(
+        with_tests.to_string().contains("ShopTests.cs"),
+        "{with_tests:#}"
     );
 }
 

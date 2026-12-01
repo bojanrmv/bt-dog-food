@@ -80,6 +80,15 @@ impl Changes {
         Ok(())
     }
 
+    /// How many of the changed files a scan left out as test code: none when
+    /// it scanned the tests too (`--tests`).
+    pub fn unscanned_tests(&self, tests_scanned: bool) -> usize {
+        self.lines
+            .keys()
+            .filter(|file| !tests_scanned && crate::is_test_code(Path::new(file)))
+            .count()
+    }
+
     /// Whether lines `start..=end` of `file` (relative to the root) changed.
     pub fn touches(&self, file: &str, start: usize, end: usize) -> bool {
         self.lines
