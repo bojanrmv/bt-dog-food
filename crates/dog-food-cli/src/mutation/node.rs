@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -59,6 +59,38 @@ pub struct NodeTests {
     /// the baseline; the others are spares for a large run.
     warm: HashMap<String, Vec<Mutex<Slot>>>,
     jobs: usize,
+    /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
+    built: Mutex<TestBuilds>,
+}
+
+/// What the builds of the tests left behind.
+#[derive(Default)]
+struct TestBuilds {
+    /// How many ran.
+    count: usize,
+    /// The run without mutants that the last one ended with, and what the
+    /// mutated files held then.
+    kept: Option<(u64, Baseline)>,
+}
+
+/// A run of every test with no mutant on.
+struct Baseline {
+    status: TestRun,
+    report: Report,
+    folder: PathBuf,
+    /// Where the run noted which test reached which mutant.
+    reached: PathBuf,
+    wall: Duration,
+}
+
+/// How starting a test runner to keep alive went.
+enum WarmStart {
+    /// It runs, and did its first run.
+    Ran(TestRun),
+    /// Its build of the tests failed, as any runner's would: the errors are
+    /// in the run's log.
+    BuildFailed,
+    Refused,
 }
 
 /// A test runner kept alive between runs, as far as it got.
@@ -129,6 +161,7 @@ impl NodeTests {
             angular,
             warm,
             jobs,
+            built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
                 .iter()
@@ -252,15 +285,31 @@ impl NodeTests {
         match slot {
             Slot::Cold => Served::Next,
             Slot::NotStarted if !run.files.is_empty() => Served::Done(None),
-            Slot::NotStarted => {
-                let status = self.start_warm(slot, index, project, run, limit);
-                if status.is_none() {
-                    *slot = Slot::Cold;
-                }
-                Served::Done(status)
-            }
+            Slot::NotStarted => Served::Done(self.serve_first(slot, index, project, run, limit)),
             Slot::Spare => self.serve_on_spare(slot, index, project, run, limit),
             Slot::Running(_) => Served::Done(run_warm(slot, name, run, limit)),
+        }
+    }
+
+    /// Starts the first runner, whose first run is `run`: how the run went,
+    /// or `None` when it has to start a runner of its own. After a build
+    /// that failed the slot stays as it is, and the next build starts a
+    /// runner again.
+    fn serve_first(
+        &self,
+        slot: &mut Slot,
+        index: usize,
+        project: Option<&AngularProject>,
+        run: &WarmRun,
+        limit: Duration,
+    ) -> Option<TestRun> {
+        match self.start_warm(slot, index, project, run, limit) {
+            WarmStart::Ran(status) => Some(status),
+            WarmStart::BuildFailed => Some(TestRun::Failed),
+            WarmStart::Refused => {
+                *slot = Slot::Cold;
+                None
+            }
         }
     }
 
@@ -298,15 +347,15 @@ impl NodeTests {
             log: &log,
             folder: &folder,
         };
-        if std::fs::create_dir_all(&folder).is_err()
-            || self
-                .start_warm(slot, index, project, &first, SPARE_START)
-                .is_none()
-        {
+        let started = std::fs::create_dir_all(&folder).is_ok()
+            && matches!(
+                self.start_warm(slot, index, project, &first, SPARE_START),
+                WarmStart::Ran(_)
+            );
+        if !started {
             *slot = Slot::Cold;
-            return false;
         }
-        true
+        started
     }
 
     /// Starts the test runner to keep alive, which does its first run.
@@ -317,14 +366,18 @@ impl NodeTests {
         project: Option<&AngularProject>,
         run: &WarmRun,
         limit: Duration,
-    ) -> Option<TestRun> {
+    ) -> WarmStart {
         let name = project.map_or("", |p| p.name.as_str());
         let started = Instant::now();
         let tag = name.replace(|c: char| !c.is_alphanumeric(), "-");
         let folder = exec::runs_folder(&self.sandbox).join(format!("warm{tag}-{index}"));
-        let server = warm::server_file(&folder)
-            .map_err(|err| debug!("warm", "{name}: {err}"))
-            .ok()?;
+        let server = match warm::server_file(&folder) {
+            Ok(server) => server,
+            Err(err) => {
+                debug!("warm", "{name}: {err}");
+                return WarmStart::Refused;
+            }
+        };
         let command = self.warm_command(&server, project);
         match Warm::start(command, &folder, self.jobs, run, limit) {
             Started::Ready(warm, status) => {
@@ -334,7 +387,19 @@ impl NodeTests {
                     started.elapsed().as_secs_f64()
                 );
                 *slot = Slot::Running(warm);
-                Some(status)
+                WarmStart::Ran(status)
+            }
+            Started::BuildFailed(output) => {
+                debug!(
+                    "warm",
+                    "{name}: the build of the tests failed after {:.1} s",
+                    started.elapsed().as_secs_f64()
+                );
+                // The run's log is where its errors are looked for.
+                match std::fs::copy(&output, run.log) {
+                    Ok(_) => WarmStart::BuildFailed,
+                    Err(_) => WarmStart::Refused,
+                }
             }
             Started::Refused(reason) => {
                 debug!(
@@ -342,7 +407,7 @@ impl NodeTests {
                     "{name}: not kept alive after {:.1} s, each run starts its own: {reason}",
                     started.elapsed().as_secs_f64()
                 );
-                None
+                WarmStart::Refused
             }
         }
     }
@@ -443,6 +508,98 @@ impl NodeTests {
                 (files.is_empty() || !own.is_empty()).then_some((Some(project), own))
             })
             .collect()
+    }
+
+    /// Runs every test with no mutant on, noting which test reaches which mutant.
+    fn baseline(&self, budget: Budget) -> Result<Baseline, String> {
+        let folder = fresh_folder(&self.sandbox, "baseline")?;
+        let reached = folder.join("reach");
+        std::fs::create_dir_all(&reached).map_err(|err| err.to_string())?;
+        let started = Instant::now();
+        let env = [("DGF_REACH", reached.to_string_lossy().into_owned())];
+        let (status, report) = self.run(&[], &env, budget.limit(HOUR), &folder)?;
+        Ok(Baseline {
+            status,
+            report,
+            folder,
+            reached,
+            wall: started.elapsed(),
+        })
+    }
+
+    /// Angular builds the tests before it runs them, and its compiler refuses
+    /// what tsc lets through in a mutated file, whose type checks are off: a
+    /// template that no longer fits a type a mutant changed, an argument it
+    /// reads as written, syntax the bundler does not take. So the run without
+    /// mutants is the last step of an Angular build. When the build in it
+    /// fails, its errors go the way of any compiler's, and the mutants behind
+    /// them come out instead of the whole run ending. A run that got past the
+    /// build is kept for [`Engine::reach`], while the mutated files stay as
+    /// they are.
+    fn build_tests(&self, budget: Budget) -> Result<(), BuildError> {
+        if self.angular.is_empty() {
+            return Ok(());
+        }
+        let stamp = self.stamp();
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if built.kept.as_ref().is_some_and(|(of, _)| *of == stamp) {
+            return Ok(());
+        }
+        built.kept = None;
+        built.count += 1;
+        // A runner kept alive holds a build of what the files were.
+        self.restart_runners();
+        super::progress(&match built.count {
+            1 => "building the tests and running them once to see which test reaches which mutant"
+                .to_string(),
+            n => format!("building the tests again with the mutants now in (build {n})"),
+        });
+        let Ok(ran) = self.baseline(budget) else {
+            // `reach` runs into the same, and says so.
+            return Ok(());
+        };
+        let errors = build_errors(&ran.folder);
+        if errors.is_empty() {
+            built.kept = Some((stamp, ran));
+            return Ok(());
+        }
+        self.restart_runners();
+        Err(BuildError::Errors(errors))
+    }
+
+    /// The run without mutants the last build ended with, when the mutated
+    /// files are still what it ran.
+    fn built_baseline(&self) -> Option<Baseline> {
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        let (of, ran) = built.kept.take()?;
+        (of == self.stamp()).then_some(ran)
+    }
+
+    /// What the mutated files hold now, as one number.
+    fn stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut files: Vec<&PathBuf> = self.mutated.iter().collect();
+        files.sort();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for file in files {
+            file.hash(&mut hasher);
+            std::fs::read(file).ok().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Stops the test runners kept alive: the next run starts them again.
+    fn restart_runners(&self) {
+        for slots in self.warm.values() {
+            for (index, slot) in slots.iter().enumerate() {
+                let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                *slot = if index == 0 {
+                    Slot::NotStarted
+                } else {
+                    Slot::Spare
+                };
+            }
+        }
     }
 
     /// What the run without mutants, which took `wall`, says about reach.
@@ -902,35 +1059,48 @@ impl Engine for NodeTests {
             errors.extend(self.type_check(project, budget)?);
         }
         if errors.is_empty() {
-            Ok(())
+            self.build_tests(budget)
         } else {
             Err(BuildError::Errors(errors))
         }
     }
 
+    /// An error outside every function, on a line without mutants, is in a
+    /// template or a declaration that any mutant of the class can break.
     fn locate(&self, files: &[FileMutants], errors: &[String]) -> Located {
-        exec::locate(&self.sandbox, &self.package, files, errors)
+        exec::locate_far(&self.sandbox, &self.package, files, errors)
     }
 
     fn reach(&self, budget: Budget) -> Result<Option<Reach>, String> {
-        let folder = fresh_folder(&self.sandbox, "baseline")?;
-        let reached = folder.join("reach");
-        std::fs::create_dir_all(&reached).map_err(|err| err.to_string())?;
-        let started = Instant::now();
-        let env = [("DGF_REACH", reached.to_string_lossy().into_owned())];
-        let (status, mut report) = self.run(&[], &env, budget.limit(HOUR), &folder)?;
+        let ran = match self.built_baseline() {
+            Some(ran) => ran,
+            None => self.baseline(budget)?,
+        };
+        let Baseline {
+            status,
+            mut report,
+            folder,
+            reached,
+            wall,
+        } = ran;
         if status == TestRun::TimedOut && budget.spent() {
             return Ok(None);
         }
         nothing_ran(&report, &folder)?;
+        let again = Instant::now();
+        let env = [("DGF_REACH", reached.to_string_lossy().into_owned())];
         let flaky = self.run_failing_again(&mut report, &env, budget, &folder);
         check_baseline(status, &report.outcome, Some(&folder))?;
         Ok(Some(self.reach_of(
             report,
             flaky,
-            started.elapsed(),
+            wall + again.elapsed(),
             &reached,
         )))
+    }
+
+    fn runs_tests_to_build(&self) -> bool {
+        !self.angular.is_empty()
     }
 
     fn pack(
@@ -1010,6 +1180,78 @@ impl Engine for NodeTests {
     fn crash_reason(&self, tag: &str) -> Option<String> {
         exec::crash_reason(&exec::runs_folder(&self.sandbox).join(tag))
     }
+}
+
+/// The errors of the builds that failed in the runs whose logs are in
+/// `folder`, as compilers print them: `path(line,column): error message`,
+/// the path as the builder gives it (from the package's folder). A build
+/// that failed without an error this can read is told in a line that names
+/// no place, so it still counts as a build that failed.
+fn build_errors(folder: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    for lines in exec::files_of(folder, "output-") {
+        let text = without_colors(&lines.join("\n"));
+        if !text.contains(warm::BUILD_FAILED) {
+            continue;
+        }
+        let found = bundler_errors(&text);
+        if found.is_empty() {
+            let said: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let shown = said.iter().take(3).copied().collect::<Vec<_>>().join(" | ");
+            errors.push(format!("the build of the tests failed: {shown}"));
+        }
+        errors.extend(found);
+    }
+    errors
+}
+
+/// The `[ERROR]` blocks of Angular's builder: the message, which can go on
+/// for more lines, then the place as `path:line:column:`, the first such
+/// line before the next error or warning.
+///
+/// ```text
+/// X [ERROR] TS2322: Type 'A' is not assignable to type 'B'.
+///   Type 'string' is not assignable to type 'B'. [plugin angular-compiler]
+///
+///     projects/site/src/app/plan.ts:134:102:
+/// ```
+fn bundler_errors(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut errors = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let Some((_, message)) = line.split_once("[ERROR] ") else {
+            continue;
+        };
+        let message = message.split(" [plugin ").next().unwrap_or(message).trim();
+        let place = lines[at + 1..]
+            .iter()
+            .take_while(|l| !l.contains("[ERROR] ") && !l.contains("[WARNING] "))
+            .find_map(|l| place_of(l.trim()));
+        errors.push(match place {
+            Some((path, line, column)) => format!("{path}({line},{column}): error {message}"),
+            None => message.to_string(),
+        });
+    }
+    errors
+}
+
+/// `projects/site/src/app/plan.ts:134:102:` gives the path, line and column.
+fn place_of(line: &str) -> Option<(&str, usize, usize)> {
+    let (rest, column) = line.strip_suffix(':')?.rsplit_once(':')?;
+    let (path, line) = rest.rsplit_once(':')?;
+    Some((path, line.parse().ok()?, column.parse().ok()?))
+}
+
+/// `text` without the escape sequences that color a terminal's output.
+fn without_colors(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        // A sequence ends with its first letter.
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        out.push_str(&part[end.map_or(part.len(), |at| at + 1)..]);
+    }
+    out
 }
 
 /// How long a run waits for packages an install removed.
@@ -1582,6 +1824,7 @@ mod tests {
         let tests = NodeTests {
             warm: HashMap::new(),
             jobs: 1,
+            built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
             script: PathBuf::from("vitest.mjs"),
@@ -1608,6 +1851,7 @@ mod tests {
         let tests = NodeTests {
             warm: HashMap::new(),
             jobs: 1,
+            built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
             script: PathBuf::from("ng.js"),
@@ -1660,6 +1904,160 @@ mod tests {
             core.include("projects/core/auth/src/lib/b.spec.ts"),
             "../auth/src/lib/b.spec.ts"
         );
+    }
+
+    #[test]
+    fn the_errors_of_a_failed_angular_build_are_read_as_a_compilers() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = |n: usize, text: &str| {
+            std::fs::write(dir.path().join(exec::log_name(n)), text).unwrap();
+        };
+        // A project that built: what its tests print is not the build's.
+        log(
+            0,
+            "stdout | a.spec.ts\nX [ERROR] printed by a test\n\n    src/a.ts:1:1:\n",
+        );
+        // Colored, as a runner started for one run prints it.
+        log(1, "Application bundle generation failed. [10.027 seconds]\n\n\u{1b}[1m\u{1b}[31mX \u{1b}[41;31m[\u{1b}[41;97mERROR\u{1b}[41;31m]\u{1b}[0m \u{1b}[1mCannot use \"&&\" with \"??\" without parentheses\u{1b}[0m\n\n    projects/site/src/app/plan.ts:134:102:\n\u{1b}[37m      134 \u{2502} ...on ?? next \u{1b}[32m&&\u{1b}[37m null) : (...\n\n  Expressions of the form \"x ?? y && z\" are not allowed in JavaScript.\n\nX [ERROR] TS2322: Type 'A' is not assignable to type 'B'.\n  Type 'string' is not assignable to type 'B'. [plugin angular-compiler]\n\n    projects/site/src/app/card.ts:359:4:\n      359 \u{2502}     <b [title]=\"title()\">\n\nX [ERROR] NG2012: Component imports must be standalone. [plugin angular-compiler]\n\n  It has no place of its own.\n");
+        let errors = build_errors(dir.path());
+        assert_eq!(
+            errors,
+            [
+                "projects/site/src/app/plan.ts(134,102): error Cannot use \"&&\" with \"??\" without parentheses",
+                "projects/site/src/app/card.ts(359,4): error TS2322: Type 'A' is not assignable to type 'B'.",
+                "NG2012: Component imports must be standalone.",
+            ]
+        );
+        assert_eq!(
+            exec::error_location(&errors[1]),
+            Some((PathBuf::from("projects/site/src/app/card.ts"), 359))
+        );
+        assert_eq!(exec::error_location(&errors[2]), None, "it names no place");
+
+        // A build that failed in words this does not read still failed.
+        let odd = tempfile::tempdir().unwrap();
+        std::fs::write(
+            odd.path().join(exec::log_name(0)),
+            "Application bundle generation failed. [1 seconds]\n\nsomething new\n",
+        )
+        .unwrap();
+        let errors = build_errors(odd.path());
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].starts_with("the build of the tests failed: Application bundle"),
+            "{errors:?}"
+        );
+        assert!(errors[0].ends_with("something new"), "{errors:?}");
+    }
+
+    /// A stand-in for `ng test`, in Node: its build fails on a line that
+    /// holds `BAD`, as Angular's does; otherwise one test passes. It notes
+    /// every start in `builds.txt`.
+    const FAKE_NG: &str = r#"
+const fs = require('fs');
+const path = require('path');
+const here = process.cwd();
+fs.appendFileSync(path.join(here, 'builds.txt'), 'x');
+const lines = fs.readFileSync(path.join(here, 'projects/site/src/a.ts'), 'utf8').split('\n');
+const bad = lines.findIndex((line) => line.includes('BAD'));
+if (bad >= 0) {
+  console.log('Application bundle generation failed. [0.1 seconds]\n');
+  console.log('\u001b[31mX [ERROR]\u001b[0m NG1010: Argument needs to be an object literal that is statically analyzable. [plugin angular-compiler]\n');
+  console.log('    projects/site/src/a.ts:' + (bad + 1) + ':5:');
+  process.exit(1);
+}
+const report = process.argv.find((a) => a.startsWith('--output-file=')).slice('--output-file='.length);
+fs.writeFileSync(report, JSON.stringify({ testResults: [{
+  name: path.join(here, 'projects/site/src/a.spec.ts'),
+  assertionResults: [{ ancestorTitles: ['a'], title: 'works', status: 'passed', duration: 1 }],
+}] }));
+"#;
+
+    #[test]
+    fn a_mutant_angulars_build_refuses_is_found_and_the_run_that_passes_is_kept() {
+        let node = Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = dir.path().join("sandbox");
+        let package = sandbox.join("web");
+        let relative = PathBuf::from("web/projects/site/src/a.ts");
+        let file = sandbox.join(&relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let script = dir.path().join("fake-ng.cjs");
+        std::fs::write(&script, FAKE_NG).unwrap();
+        let source = "export const a = 'x';\nexport const b = 'y';\n";
+        let mutants =
+            dog_food_core::mutate::mutants(source, dog_food_core::Language::TypeScript).unwrap();
+        let second = mutants.iter().find(|m| m.line == 2).unwrap().id;
+        let files = [FileMutants {
+            relative,
+            source: source.into(),
+            mutants,
+            functions: Vec::new(),
+        }];
+        let tests = NodeTests {
+            warm: HashMap::new(),
+            jobs: 1,
+            built: Mutex::default(),
+            package: package.clone(),
+            runner: Runner::Angular,
+            script,
+            angular: vec![AngularProject {
+                name: "site".into(),
+                root: "projects/site".into(),
+                source_root: "projects/site/src".into(),
+            }],
+            sandbox: sandbox.clone(),
+            mutated: HashSet::from([absolute(&file)]),
+        };
+        let builds = || {
+            std::fs::read_to_string(package.join("builds.txt"))
+                .unwrap_or_default()
+                .len()
+        };
+        let budget = Budget::minutes(None);
+
+        // The sandbox's file has one line more on top: the mutant of line 2
+        // is on its line 3.
+        std::fs::write(
+            &file,
+            "// @ts-nocheck\nexport const a = 'x';\nexport const b = BAD;\n",
+        )
+        .unwrap();
+        let Err(BuildError::Errors(errors)) = tests.build(Round::All, budget) else {
+            panic!("the build fails");
+        };
+        assert_eq!(
+            errors,
+            ["projects/site/src/a.ts(3,5): error NG1010: Argument needs to be an object literal that is statically analyzable."]
+        );
+        let located = tests.locate(&files, &errors);
+        assert_eq!(located.broken, HashSet::from([second]));
+        assert!(located.suspects.is_empty());
+
+        // Without it the build passes, and ends with the run of every test.
+        std::fs::write(
+            &file,
+            "// @ts-nocheck\nexport const a = 'x';\nexport const b = 'y';\n",
+        )
+        .unwrap();
+        assert!(tests.build(Round::All, budget).is_ok());
+        assert_eq!(builds(), 2);
+        // The same files again: nothing to build or run.
+        assert!(tests.build(Round::Mutated, budget).is_ok());
+        assert_eq!(builds(), 2);
+        let reach = tests.reach(budget).unwrap().expect("the tests ran");
+        assert_eq!(builds(), 2, "the build's run is the one that is read");
+        assert!(reach.times.contains_key("a > works"), "{:?}", reach.times);
+        assert!(reach.failing.is_empty());
+
+        // A run for other files is not kept: the tests run again.
+        assert!(tests.build(Round::All, budget).is_ok());
+        std::fs::write(&file, "// @ts-nocheck\nexport const a = 'z';\n").unwrap();
+        assert!(tests.reach(budget).unwrap().is_some());
+        assert_eq!(builds(), 4);
     }
 
     #[test]

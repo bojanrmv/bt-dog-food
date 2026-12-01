@@ -24,7 +24,11 @@ const SERVER: &str = include_str!("../../assets/dgf-vitest-server.mjs");
 const MARK: &str = "\u{1}dgf\t";
 /// What Angular's builder prints when the build fails: in watch mode it then
 /// waits for a change instead of ending.
-const BUILD_FAILED: &str = "bundle generation failed";
+pub const BUILD_FAILED: &str = "bundle generation failed";
+/// The errors follow that line: the output has to stay quiet this long
+/// before it is read, and is waited for no longer than `SETTLING_MOST`.
+const SETTLED: Duration = Duration::from_millis(300);
+const SETTLING_MOST: Duration = Duration::from_secs(5);
 /// How long a stopped run's test processes get to be noticed as gone.
 const STOPPING: Duration = Duration::from_secs(15);
 /// No processor time for this long before the runner started: it is waiting
@@ -107,6 +111,9 @@ pub struct Warm {
 /// How a start ended.
 pub enum Started {
     Ready(Warm, TestRun),
+    /// The runner's build of the tests failed; its output, with the errors,
+    /// is in this file. A runner started the other way would fail too.
+    BuildFailed(PathBuf),
     /// Not this way, with the reason: run the tests the cold way.
     Refused(String),
 }
@@ -176,6 +183,10 @@ impl Warm {
                         TestRun::Passed
                     };
                     return Started::Ready(self, status);
+                }
+                Waited::Line(Line::BuildFailed) => {
+                    settle(log);
+                    return Started::BuildFailed(log.to_path_buf());
                 }
                 other => {
                     let reason = why_refused(other);
@@ -324,10 +335,23 @@ impl Drop for Warm {
     }
 }
 
+/// Waits until the runner has printed what it has to say, to `log`.
+fn settle(log: &Path) {
+    let size = || std::fs::metadata(log).map_or(0, |m| m.len());
+    let until = Instant::now() + SETTLING_MOST;
+    let (mut last, mut quiet) = (size(), Instant::now());
+    while Instant::now() < until && quiet.elapsed() < SETTLED {
+        std::thread::sleep(Duration::from_millis(25));
+        let now = size();
+        if now != last {
+            (last, quiet) = (now, Instant::now());
+        }
+    }
+}
+
 /// Why a first run did not come.
 fn why_refused(waited: Waited) -> String {
     match waited {
-        Waited::Line(Line::BuildFailed) => "the build failed".into(),
         Waited::Line(Line::Refused(reason)) => reason,
         Waited::OverTime => "no first run in time".into(),
         _ => "it ended before its first run".into(),
@@ -428,7 +452,7 @@ mod tests {
     const FAKE: &str = r#"
 const fs = require('fs');
 const say = (s) => process.stdout.write('\n\u0001dgf\t' + s + '\n');
-if (process.env.FAKE === 'build') { console.log('Application bundle generation failed. [1 seconds]'); setInterval(() => {}, 1000); return; }
+if (process.env.FAKE === 'build') { console.log('Application bundle generation failed. [1 seconds]'); setTimeout(() => console.log('X [ERROR] said a little later'), 150); setInterval(() => {}, 1000); return; }
 if (process.env.FAKE === 'exit') { process.exit(3); }
 say('init');
 say('done\t0');
@@ -516,6 +540,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                     warm
                 }
                 Started::Refused(reason) => panic!("{reason}"),
+                Started::BuildFailed(log) => panic!("the build failed: {}", log.display()),
             }
         }
     }
@@ -564,12 +589,23 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
     }
 
     #[test]
-    fn a_failed_build_or_an_early_end_is_refused_instead_of_waiting() {
+    fn an_early_end_is_refused_instead_of_waiting() {
         let Some(fake) = fake() else { return };
-        for kind in ["build", "exit"] {
-            let started = Instant::now();
-            assert!(matches!(fake.start(kind), Started::Refused(_)), "{kind}");
-            assert!(started.elapsed() < Duration::from_secs(20), "{kind}");
-        }
+        let started = Instant::now();
+        assert!(matches!(fake.start("exit"), Started::Refused(_)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_failed_build_is_told_with_the_errors_printed_after_it() {
+        let Some(fake) = fake() else { return };
+        let started = Instant::now();
+        let Started::BuildFailed(log) = fake.start("build") else {
+            panic!("the build failed");
+        };
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let said = std::fs::read_to_string(log).unwrap();
+        assert!(said.contains(BUILD_FAILED), "{said}");
+        assert!(said.contains("[ERROR] said a little later"), "{said}");
     }
 }

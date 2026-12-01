@@ -585,6 +585,12 @@ pub trait Engine: Sync {
     fn drop_broken(&mut self, _errors: &[String], _budget: Budget) -> bool {
         false
     }
+    /// Whether this engine's build ends with the run of every test without
+    /// mutants, which [`Engine::reach`] then reads instead of running it: the
+    /// test runner is what builds the tests, and its errors are the build's.
+    fn runs_tests_to_build(&self) -> bool {
+        false
+    }
     /// Whether a test project left out of the run (it did not build or could
     /// not run) uses the code in `relative` (a path in the sandbox).
     fn skipped_may_reach(&self, _relative: &std::path::Path) -> bool {
@@ -1154,11 +1160,8 @@ fn run_language(
         mark_untested(&prepared.files, result, Untested::Build);
         return Ok(cache::KilledBy::new());
     }
-    progress(&format!(
-        "running the tests once to see which test reaches which mutant (the build took {:.1} s; {:.1} s so far)",
-        secs(built),
-        secs(started)
-    ));
+    let in_build = prepared.engine.runs_tests_to_build();
+    tell_reach_starts(in_build, built, started);
     let reached = prepared.engine.reach(budget);
     if !matches!(reached, Ok(Some(_))) {
         result.notes.extend(prepared.engine.notes());
@@ -1167,7 +1170,7 @@ fn run_language(
         mark_untested(&prepared.files, result, Untested::Baseline);
         return Ok(cache::KilledBy::new());
     };
-    result.baseline += reach.duration;
+    add_baseline_time(result, reach.duration, in_build);
     progress(&format!(
         "the tests took {:.1} s (test projects run side by side); by test home: {}",
         reach.duration.as_secs_f64(),
@@ -1200,6 +1203,27 @@ fn run_language(
     result.notes.extend(prepared.engine.notes());
     mark_untested(&prepared.files, result, Untested::TestRuns);
     Ok(killer_files(killers, &reach))
+}
+
+/// Says that the run without mutants starts, unless the build ended with it
+/// (`in_build`) and said so.
+fn tell_reach_starts(in_build: bool, built: Instant, started: Instant) {
+    if !in_build {
+        progress(&format!(
+            "running the tests once to see which test reaches which mutant (the build took {:.1} s; {:.1} s so far)",
+            secs(built),
+            secs(started)
+        ));
+    }
+}
+
+/// Counts the time of the run without mutants. When the build ended with
+/// that run, the build's time is what it took before it.
+fn add_baseline_time(result: &mut RunResult, baseline: Duration, in_build: bool) {
+    result.baseline += baseline;
+    if in_build {
+        result.build = result.build.saturating_sub(baseline);
+    }
 }
 
 /// A mutant no test that ran reaches, in code a skipped test project uses,

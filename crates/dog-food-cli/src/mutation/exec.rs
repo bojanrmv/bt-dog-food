@@ -439,6 +439,37 @@ impl Located {
 /// compile checks in memory do, when it is inside the mutant's own code)
 /// blames that one alone.
 pub fn locate(sandbox: &Path, base: &Path, files: &[FileMutants], errors: &[String]) -> Located {
+    locate_as(sandbox, base, files, errors, Outside::Suspects)
+}
+
+/// [`locate`] where an error outside every function, on a line without
+/// mutants, can come from any mutant of the file: an Angular template is
+/// checked against the types of the whole class. It then names nobody, and
+/// the search for an error that names no mutant finds its cause.
+pub fn locate_far(
+    sandbox: &Path,
+    base: &Path,
+    files: &[FileMutants],
+    errors: &[String],
+) -> Located {
+    locate_as(sandbox, base, files, errors, Outside::Nobody)
+}
+
+/// Whom an error outside every function, on a line without mutants, blames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outside {
+    /// The mutants outside functions.
+    Suspects,
+    Nobody,
+}
+
+fn locate_as(
+    sandbox: &Path,
+    base: &Path,
+    files: &[FileMutants],
+    errors: &[String],
+    outside: Outside,
+) -> Located {
     let ids: HashSet<usize> = files
         .iter()
         .flat_map(|f| f.mutants.iter().map(|m| m.id))
@@ -467,7 +498,7 @@ pub fn locate(sandbox: &Path, base: &Path, files: &[FileMutants], errors: &[Stri
             if *flow {
                 function_suspects(file, line, &mut located);
             } else {
-                locate_line(file, line, &mut located);
+                locate_line(file, line, outside, &mut located);
             }
         }
     }
@@ -538,7 +569,7 @@ fn is_flow_error(error: &str) -> bool {
 /// every mutant of the whole function around the line is a suspect: a mutant
 /// can change a type (`a ?? b` to a nullable `a` in an anonymous object) and
 /// the error shows where a lambda further down uses it.
-fn locate_line(file: &FileMutants, line: usize, located: &mut Located) {
+fn locate_line(file: &FileMutants, line: usize, outside: Outside, located: &mut Located) {
     let on_line: Vec<usize> = file
         .mutants
         .iter()
@@ -558,7 +589,8 @@ fn locate_line(file: &FileMutants, line: usize, located: &mut Located) {
     }
     match containing(file, line).last() {
         Some(&(start, end)) => suspects_in(file, start, end, located),
-        None => outside_suspects(file, located),
+        None if outside == Outside::Suspects => outside_suspects(file, located),
+        None => {}
     }
 }
 
@@ -926,6 +958,48 @@ four
             &["C.cs(3,18): error CS0103: The name 'U' does not exist".to_string()],
         );
         assert_eq!(located.suspects, outside, "not the function below it");
+    }
+
+    #[test]
+    fn an_error_in_a_template_names_nobody_where_any_mutant_of_the_file_can_cause_it() {
+        let source = "@Component({\n  template: `<b [title]=\"title()\"></b>`,\n})\nexport class Card {\n  kind = 'a';\n  title() {\n    const kind = this.kind;\n    return kind + '!';\n  }\n}\n";
+        let mutants =
+            dog_food_core::mutate::mutants(source, dog_food_core::Language::TypeScript).unwrap();
+        let on = |lines: std::ops::RangeInclusive<usize>| -> HashSet<usize> {
+            let found = mutants.iter().filter(|m| lines.contains(&m.line));
+            found.map(|m| m.id).collect()
+        };
+        // The field's string; the function's block and its string.
+        let (field, body) = (on(5..=5), on(6..=9));
+        assert_eq!((field.len(), body.len()), (1, 2), "{mutants:?}");
+        let file = FileMutants {
+            relative: PathBuf::from("card.ts"),
+            source: source.into(),
+            mutants,
+            functions: vec![(6, 9)],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let files = std::slice::from_ref(&file);
+        // The sandbox's file has one line more on top: line 3 is the template.
+        let template = ["card.ts(3,14): error TS2322: Type 'string | undefined' is not assignable to type 'string'.".to_string()];
+        assert!(locate_far(dir.path(), dir.path(), files, &template).is_empty());
+        assert_eq!(
+            locate(dir.path(), dir.path(), files, &template).suspects,
+            field,
+            "read the other way, it suspects the mutants outside functions"
+        );
+        // An error on a mutant's own line still names it.
+        let own = ["card.ts(6,10): error NG1010: not statically analyzable".to_string()];
+        assert_eq!(
+            locate_far(dir.path(), dir.path(), files, &own).broken,
+            field
+        );
+        // And one in a function, on a line without mutants, suspects that function's.
+        let inside = ["card.ts(8,5): error TS2322: no".to_string()];
+        assert_eq!(
+            locate_far(dir.path(), dir.path(), files, &inside).suspects,
+            body
+        );
     }
 
     #[test]
