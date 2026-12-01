@@ -221,3 +221,27 @@ export function label(a?: string, b?: string, c?: string): string {
   // mutant: logical ?? -> &&
   return first + ((a ?? b) ?? second);
 }
+
+// Angular reads the options of a signal input, model or output, and all a
+// query is given, as written: a switch there stops the build. The first
+// argument of `input()` and `model()` is a value like any other, and the
+// body of a `transform` runs later.
+declare const input: any, model: any, output: any, viewChild: any, contentChildren: any;
+export class Chips {
+  readonly row = input.required<string | null>({ alias: "chipRow" });
+  // mutant: string "all" -> ""
+  // mutant: method v.trim() -> v
+  readonly kind = input("all", { alias: "chipKind", transform: (v: string) => v.trim() });
+  // mutant: boolean false -> true
+  readonly open = model(false, { alias: "chipOpen" });
+  readonly picked = output<string>({ alias: "chipPicked" });
+  readonly list = viewChild.required<unknown>("list", { read: Object });
+  readonly items = contentChildren("item", { descendants: true });
+  // Not a field's declaration: a call like any other.
+  // mutant: block {... -> {}
+  describe(): string {
+    // mutant: object { alias: "chipRow" } -> {}
+    // mutant: string "chipRow" -> ""
+    return output({ alias: "chipRow" });
+  }
+}

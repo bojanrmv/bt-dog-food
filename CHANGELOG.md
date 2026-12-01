@@ -2,6 +2,12 @@
 
 What each version changed for people who use `dgf`. A version is not released without a section here: CI and the release workflow check it, and the section becomes the notes of the GitHub release ([releasing](docs/releasing.md)). Links inside a section are full URLs, because the release page shows it too.
 
+## Unreleased
+
+Fixed:
+
+- `dgf mutate` on Angular: the options of a signal `input()`, `model()` or `output()` and the arguments of a query (`viewChild`, `contentChildren`) are no longer mutated. Angular reads them as written, and a mutant there stopped the build.
+
 ## 0.1.8
 
 Nothing changes in what `dgf` does: this version is 0.1.7 with release notes.

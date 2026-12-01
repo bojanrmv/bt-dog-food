@@ -12,7 +12,7 @@ impl Rules for TypeScript {
     fn collect<'t>(&self, node: Node<'t>, src: &[u8], found: &mut Vec<Found<'t>>) {
         let mutators = MUTATORS.iter().filter(|(kind, _)| *kind == node.kind());
         for (_, mutator) in mutators {
-            if !skipped(node) {
+            if !skipped(node) && !read_as_written(node, src) {
                 mutator(node, src, found);
             }
         }
@@ -194,6 +194,79 @@ fn skipped(node: Node) -> bool {
         current = n.parent();
     }
     false
+}
+
+/// Whether Angular's compiler reads `node` as it is written: it is in an
+/// argument of a signal declaration that has to be a literal (see
+/// [`is_read_as_written`]). A switch there stops the build of every file
+/// (NG1010), so nothing is mutated, as in a decorator. Code that runs later,
+/// such as the body of an input's `transform`, is mutated as usual.
+fn read_as_written(node: Node, src: &[u8]) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if runs_later(parent, current) {
+            return false;
+        }
+        if is_read_as_written(parent, current, src) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Whether `child` of `parent` is code that runs when a function is called:
+/// a block, or the expression an arrow function returns.
+fn runs_later(parent: Node, child: Node) -> bool {
+    parent.kind() == "statement_block"
+        || FUNCTIONS_WITH_BODY.contains(&parent.kind())
+            && parent.child_by_field_name("body") == Some(child)
+}
+
+const FUNCTIONS_WITH_BODY: &[&str] = &["arrow_function", "function_expression", "function"];
+
+/// Signal declarations whose every argument Angular reads as written: an
+/// input or output's options (`{ alias: 'name' }`), a query's locator and
+/// options (`viewChild('ref', { read: ElementRef })`).
+const DECLARED_BY_LITERALS: &[&str] = &[
+    "input.required",
+    "model.required",
+    "output",
+    "viewChild",
+    "viewChild.required",
+    "viewChildren",
+    "contentChild",
+    "contentChild.required",
+    "contentChildren",
+];
+
+/// Those whose first argument is a value like any other (`input(0)`), with
+/// options read as written after it.
+const DECLARED_WITH_A_VALUE: &[&str] = &["input", "model", "outputFromObservable"];
+
+/// Whether `argument` is an argument (`arguments` holds a call's) that
+/// Angular reads as written: the call declares an input, a model, an output
+/// or a query, as the value of a class field.
+fn is_read_as_written(arguments: Node, argument: Node, src: &[u8]) -> bool {
+    let Some(call) = arguments
+        .parent()
+        .filter(|call| arguments.kind() == "arguments" && call.kind() == "call_expression")
+    else {
+        return false;
+    };
+    let declares_a_field = call
+        .parent()
+        .is_some_and(|field| field.kind() == "public_field_definition");
+    let Some(callee) = call
+        .child_by_field_name("function")
+        .filter(|_| declares_a_field)
+    else {
+        return false;
+    };
+    let name = compact(callee, src);
+    DECLARED_BY_LITERALS.contains(&name.as_str())
+        || DECLARED_WITH_A_VALUE.contains(&name.as_str())
+            && arguments.named_child(0) != Some(argument)
 }
 
 fn operator(node: Node) -> Option<Node> {
