@@ -130,7 +130,9 @@ impl Default for Timeouts {
 }
 
 impl Timeouts {
-    /// The limit for a run of `tests` (every test when `None`).
+    /// The limit for a run of `tests` (every test when `None`). Where a run
+    /// takes every test of the homes it is given (`Reach::whole_homes`), all
+    /// of their tests count, not only `tests`.
     fn limit(&self, reach: &Reach, tests: Option<&BTreeSet<String>>) -> Duration {
         let chosen: Vec<&String> = match tests {
             Some(tests) => tests.iter().collect(),
@@ -138,7 +140,11 @@ impl Timeouts {
         };
         let homes: BTreeSet<&String> = chosen.iter().filter_map(|t| reach.home.get(*t)).collect();
         let startup: Duration = homes.iter().filter_map(|h| reach.startup.get(*h)).sum();
-        let time: Duration = chosen.iter().filter_map(|t| reach.times.get(*t)).sum();
+        let time: Duration = if reach.whole_homes && tests.is_some() {
+            reach.time_of_homes(&homes)
+        } else {
+            chosen.iter().filter_map(|t| reach.times.get(*t)).sum()
+        };
         (startup + time).mul_f64(self.factor) + self.extra
     }
 }
@@ -312,9 +318,24 @@ pub struct Reach {
     pub probed: HashSet<usize>,
     /// For those: the tests in which their value differed from the original's.
     pub changed: HashMap<usize, BTreeSet<String>>,
+    /// TypeScript: a run takes every test of the test files it is given, not
+    /// only the tests it is for, and every test is listed under two names.
+    pub whole_homes: bool,
 }
 
 impl Reach {
+    /// What every test of `homes` took together without mutants, where each
+    /// test is listed under two names (`whole_homes`).
+    fn time_of_homes(&self, homes: &BTreeSet<&String>) -> Duration {
+        let both_names: Duration = self
+            .times
+            .iter()
+            .filter(|(test, _)| self.home.get(*test).is_some_and(|h| homes.contains(h)))
+            .map(|(_, time)| *time)
+            .sum();
+        both_names / 2
+    }
+
     /// The probed mutants that tests reach but whose value no test changed:
     /// they behave the same in every test, so they survive without a run.
     /// Every other probed mutant keeps only the tests that changed its value,
@@ -2850,6 +2871,45 @@ mod tests {
         );
         // Every test: (2000 + 4000 + 1400) × 1.5 + 5000
         assert_eq!(timeouts.limit(&reach, None), Duration::from_millis(16100));
+    }
+
+    #[test]
+    fn a_run_that_takes_whole_test_files_may_take_as_long_as_all_their_tests() {
+        // A test file with one quick test and one slow one, each listed
+        // under the two names the frameworks use.
+        let mut reach = reach(&[(0, &["page > quick"])]);
+        for (test, ms) in [
+            ("page > quick", 100),
+            ("page quick", 100),
+            ("page > slow", 9000),
+            ("page slow", 9000),
+        ] {
+            reach.home.insert(test.into(), "page.spec.ts".into());
+            reach.times.insert(test.into(), Duration::from_millis(ms));
+        }
+        reach
+            .home
+            .insert("other > one".into(), "other.spec.ts".into());
+        reach
+            .times
+            .insert("other > one".into(), Duration::from_millis(50_000));
+        reach
+            .startup
+            .insert("page.spec.ts".into(), Duration::from_millis(2000));
+        let timeouts = Timeouts::default();
+        let quick: BTreeSet<String> = ["page > quick".to_string()].into();
+        // Only the test the run is for: (2000 + 100) × 1.5 + 5000.
+        assert_eq!(
+            timeouts.limit(&reach, Some(&quick)),
+            Duration::from_millis(8150)
+        );
+        // The runner takes the whole file: (2000 + 100 + 9000) × 1.5 + 5000,
+        // and no other file's tests.
+        reach.whole_homes = true;
+        assert_eq!(
+            timeouts.limit(&reach, Some(&quick)),
+            Duration::from_millis(21_650)
+        );
     }
 
     #[test]

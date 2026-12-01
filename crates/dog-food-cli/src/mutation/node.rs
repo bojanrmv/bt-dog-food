@@ -643,6 +643,7 @@ impl NodeTests {
             times: report.times,
             startup,
             duration: wall,
+            whole_homes: true,
             ..Reach::default()
         };
         for line in lines_in(reached) {
