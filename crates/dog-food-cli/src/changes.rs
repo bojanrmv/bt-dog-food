@@ -81,6 +81,8 @@ impl ChangedFunction {
 pub struct ChangesRun {
     pub base: String,
     pub base_commit: String,
+    /// The branches the work merges into: see [`git::own_changes`].
+    pub mainlines: Vec<String>,
     pub head: Option<String>,
     pub branch: Option<String>,
     pub scope: Scope,
@@ -122,6 +124,8 @@ impl ChangesRun {
 pub struct Request<'a> {
     pub root: &'a Path,
     pub base: String,
+    /// `[changes] base` in dgf.toml, which may be another branch than `base`.
+    pub configured_base: Option<String>,
     /// Compare the staged content instead of the working tree.
     pub staged: bool,
     pub scope: Scope,
@@ -133,7 +137,10 @@ pub struct Request<'a> {
 pub fn collect(request: Request) -> Result<ChangesRun, String> {
     let started = Instant::now();
     let (base_commit, base_note) = git::merge_base(request.root, &request.base)?;
-    let (files, merged) = git::own_changes(request.root, &base_commit, request.staged)?;
+    let mainlines: Vec<String> = std::iter::once(request.base.clone())
+        .chain(request.configured_base.clone())
+        .collect();
+    let (files, merged) = git::own_changes(request.root, &base_commit, &mainlines, request.staged)?;
     let files: Vec<FileChange> = files
         .into_iter()
         .filter(|file| is_source(&request, file))
@@ -153,7 +160,7 @@ pub fn collect(request: Request) -> Result<ChangesRun, String> {
             ""
         };
         warnings.push(format!(
-            "{} changed files came in only by merge commits since {} ({}{more}) and are left out; files the branch also changed are kept",
+            "{} changed files came in only when the branch merged its base again since {} ({}{more}) and are left out; files the branch also changed are kept",
             merged.len(),
             git::short(request.root, &base_commit),
             shown.join(", ")
@@ -170,6 +177,7 @@ pub fn collect(request: Request) -> Result<ChangesRun, String> {
     Ok(ChangesRun {
         base_commit: git::short(request.root, &base_commit),
         base: request.base,
+        mainlines,
         head,
         branch,
         scope: request.scope,

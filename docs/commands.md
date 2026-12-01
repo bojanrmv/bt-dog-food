@@ -96,6 +96,8 @@ dgf changes [OPTIONS]
 
 Formats: `table`, `json`, `markdown`, `html`, `sarif`, `agent`.
 
+Changed is everything between the merge base and the working tree, including what other branches and pull requests merged in brought. Only the files that came in when the branch merged its base again (`main` merged into the branch after the `--base` commit) are left out, with a warning that counts them. The base here is `--base`, `[changes] base`, `main` or `master`.
+
 ```powershell
 dgf changes                                         # branch + uncommitted edits vs main
 dgf changes --base develop

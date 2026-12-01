@@ -352,6 +352,7 @@ mod tests {
         ChangesRun {
             base: "main".into(),
             base_commit: "abc1234".into(),
+            mainlines: vec!["main".into()],
             head: Some("def5678".into()),
             branch: Some("feature".into()),
             scope: Scope::Lines,

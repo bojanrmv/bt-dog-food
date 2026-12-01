@@ -102,11 +102,14 @@ pub fn changed(settings: &Settings, base: Option<String>) -> Result<Changed, Fai
     let (base, mut warnings) = crate::base_for(base, settings, &root)?;
     let (commit, note) = git::merge_base(&root, &base).map_err(usage)?;
     warnings.extend(note);
-    let (files, merged) = git::own_changes(&root, &commit, false).map_err(usage)?;
+    let mainlines: Vec<String> = std::iter::once(base.clone())
+        .chain(settings.config.changes.base.clone())
+        .collect();
+    let (files, merged) = git::own_changes(&root, &commit, &mainlines, false).map_err(usage)?;
     let short = git::short(&root, &commit);
     if !merged.is_empty() {
         warnings.push(format!(
-            "{} changed files came in only by merge commits since {short} and are left out",
+            "{} changed files came in only when the branch merged its base again since {short} and are left out",
             merged.len()
         ));
     }

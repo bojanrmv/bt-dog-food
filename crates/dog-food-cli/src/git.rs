@@ -204,40 +204,45 @@ pub fn show(root: &Path, commit: &str, path: &str) -> Option<String> {
 /// Files that differ between `commit` and the working tree (committed and
 /// uncommitted edits) plus untracked files, or with `staged` only what is
 /// staged for the next commit. Deleted files are left out.
-pub fn changed_files(root: &Path, commit: &str, staged: bool) -> Result<Vec<FileChange>, String> {
-    Ok(own_changes(root, commit, staged)?.0)
+/// `mainlines`: see [`own_changes`].
+pub fn changed_files(
+    root: &Path,
+    commit: &str,
+    mainlines: &[String],
+    staged: bool,
+) -> Result<Vec<FileChange>, String> {
+    Ok(own_changes(root, commit, mainlines, staged)?.0)
 }
 
 /// The changes since `commit` (see `changed_files`) without the files that
-/// only merge commits on the way changed (a branch that merged its base
-/// after `commit`), and those files' paths.
+/// only came in when the branch merged its base again after `commit`, and
+/// those files' paths. `mainlines` are the branches the work merges into
+/// (the base that was asked for, the one dgf.toml names); `main` or `master`
+/// counts as one too.
 pub fn own_changes(
     root: &Path,
     commit: &str,
+    mainlines: &[String],
     staged: bool,
 ) -> Result<(Vec<FileChange>, Vec<String>), String> {
     let files = all_changes(root, commit, staged)?;
-    let merged = merged_in(root, commit, &files);
+    let merged = merged_in(root, commit, mainlines, &files);
     let (dropped, own): (Vec<FileChange>, Vec<FileChange>) =
         files.into_iter().partition(|f| merged.contains(&f.path));
     Ok((own, dropped.into_iter().map(|f| f.path).collect()))
 }
 
-/// Files of `files` that only merges changed between `base` and HEAD: on
-/// the first-parent chain from HEAD back to `base`, a merge changed them and
-/// no commit of the branch did, and the working tree leaves them as in HEAD.
-fn merged_in(root: &Path, base: &str, files: &[FileChange]) -> HashSet<String> {
-    let merges: Vec<String> = run(
-        root,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--merges",
-            &format!("{base}..HEAD"),
-        ],
-    )
-    .map(|text| text.lines().map(str::to_string).collect())
-    .unwrap_or_default();
+/// Files of `files` that only merges of the base changed between `base` and
+/// HEAD: on the first-parent chain from HEAD back to `base`, such a merge
+/// (see [`base_merges`]) changed them and nothing else of the branch did, and
+/// the working tree leaves them as in HEAD.
+fn merged_in(
+    root: &Path,
+    base: &str,
+    mainlines: &[String],
+    files: &[FileChange],
+) -> HashSet<String> {
+    let merges = base_merges(root, base, mainlines);
     if merges.is_empty() {
         return HashSet::new();
     }
@@ -269,6 +274,65 @@ fn merged_in(root: &Path, base: &str, files: &[FileChange]) -> HashSet<String> {
             merged && blob(&current, &f.path) == blob(base, &f.path)
         })
         .map(|f| f.path.clone())
+        .collect()
+}
+
+/// The merges on the first-parent chain from HEAD back to `base` that brought
+/// the base branch's work into this one: a parent they merged in is a commit
+/// of a mainline, as "Merge branch 'main' into feature" has. Any other merge
+/// is the branch's own work: a feature branch merged into an integration
+/// branch, a pull request merged into the branch that is being compared with
+/// an older commit of itself.
+fn base_merges(root: &Path, base: &str, mainlines: &[String]) -> Vec<String> {
+    let merges: Vec<Vec<String>> = run(
+        root,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--merges",
+            "--parents",
+            &format!("{base}..HEAD"),
+        ],
+    )
+    .map(|text| {
+        let ids = |line: &str| line.split_whitespace().map(str::to_string).collect();
+        text.lines().map(ids).collect()
+    })
+    .unwrap_or_default();
+    if merges.is_empty() {
+        return Vec::new();
+    }
+    let mainline = mainline_commits(root, base, mainlines);
+    merges
+        .into_iter()
+        .filter(|ids| ids.iter().skip(2).any(|merged| mainline.contains(merged)))
+        .filter_map(|ids| ids.into_iter().next())
+        .collect()
+}
+
+/// The commits since `base` on the first-parent chain of each mainline:
+/// `mainlines`, `main` or `master`, and their remote copies. A branch is
+/// merged into its mainline as a second parent, so its commits are not on
+/// that chain.
+fn mainline_commits(root: &Path, base: &str, mainlines: &[String]) -> HashSet<String> {
+    let mut branches: Vec<String> = mainlines.to_vec();
+    branches.extend(default_base(root));
+    let remotes: Vec<String> = branches
+        .iter()
+        .filter_map(|branch| remote_copy(root, branch))
+        .collect();
+    branches.extend(remotes);
+    let not_base = format!("^{base}");
+    branches
+        .iter()
+        .filter(|branch| exists(root, branch))
+        .flat_map(|branch| {
+            run(root, &["rev-list", "--first-parent", branch, &not_base])
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -478,14 +542,115 @@ rename to new/Name.cs
         commit("shared.cs", "2 and mine");
         commit("after.cs", "mine too");
 
-        let (own, dropped) = own_changes(root, &base, false).unwrap();
+        let (own, dropped) = own_changes(root, &base, &[], false).unwrap();
         let mut kept: Vec<&str> = own.iter().map(|f| f.path.as_str()).collect();
         kept.sort();
         assert_eq!(kept, ["after.cs", "own.cs", "shared.cs"]);
         assert_eq!(dropped, ["theirs.cs"]);
         // A working-tree edit makes the file the branch's own.
         std::fs::write(root.join("theirs.cs"), "edited here").unwrap();
-        assert!(own_changes(root, &base, false).unwrap().1.is_empty());
+        assert!(own_changes(root, &base, &[], false).unwrap().1.is_empty());
+    }
+
+    /// A repository with `main` and a way to commit and merge in it.
+    struct Repo(tempfile::TempDir);
+
+    impl Repo {
+        fn new() -> Repo {
+            let repo = Repo(tempfile::tempdir().unwrap());
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.commit("first.cs");
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            run(self.0.path(), &[&who, args].concat()).unwrap()
+        }
+
+        fn commit(&self, name: &str) {
+            std::fs::write(self.0.path().join(name), name).unwrap();
+            self.git(&["add", name]);
+            self.git(&["commit", "-q", "-m", name]);
+        }
+
+        /// A branch from `from` with one commit, merged into `into` the way
+        /// a pull request is.
+        fn merge_feature(&self, name: &str, from: &str, into: &str) {
+            self.git(&["checkout", "-q", "-b", name, from]);
+            self.commit(&format!("{name}.cs"));
+            self.git(&["checkout", "-q", into]);
+            self.git(&["merge", "-q", "--no-ff", "--no-edit", name]);
+        }
+
+        fn head(&self) -> String {
+            self.git(&["rev-parse", "HEAD"]).trim().to_string()
+        }
+
+        /// What `own_changes` keeps and leaves out since `base`, sorted.
+        fn changes(&self, base: &str, mainlines: &[&str]) -> (Vec<String>, Vec<String>) {
+            let mainlines: Vec<String> = mainlines.iter().map(|m| m.to_string()).collect();
+            let (own, mut dropped) = own_changes(self.0.path(), base, &mainlines, false).unwrap();
+            let mut kept: Vec<String> = own.into_iter().map(|f| f.path).collect();
+            kept.sort();
+            dropped.sort();
+            (kept, dropped)
+        }
+    }
+
+    #[test]
+    fn work_merged_into_an_integration_branch_is_the_branchs_own() {
+        let repo = Repo::new();
+        repo.git(&["checkout", "-q", "-b", "development"]);
+        repo.commit("dev.cs");
+        let base = repo.head();
+        // An integration branch whose every change arrives by a merge.
+        repo.git(&["checkout", "-q", "-b", "integration"]);
+        repo.merge_feature("one", "integration", "integration");
+        repo.merge_feature("two", "integration", "integration");
+        assert_eq!(
+            repo.changes(&base, &["development"]),
+            (vec!["one.cs".to_string(), "two.cs".to_string()], vec![]),
+            "nothing of it came from development"
+        );
+        // Development moves on and is merged in: that is not its work.
+        repo.git(&["checkout", "-q", "development"]);
+        repo.commit("later.cs");
+        repo.git(&["checkout", "-q", "integration"]);
+        repo.git(&["merge", "-q", "--no-ff", "--no-edit", "development"]);
+        assert_eq!(
+            repo.changes(&base, &["development"]),
+            (
+                vec!["one.cs".to_string(), "two.cs".to_string()],
+                vec!["later.cs".to_string()]
+            )
+        );
+        // Without its name, a branch that is not main or master is not
+        // known to be what the work merges into: its files are kept.
+        assert!(repo.changes(&base, &[]).1.is_empty());
+    }
+
+    #[test]
+    fn pull_requests_merged_since_an_older_commit_of_the_same_branch_are_kept() {
+        let repo = Repo::new();
+        repo.git(&["checkout", "-q", "-b", "development"]);
+        let base = repo.head();
+        repo.merge_feature("card-a", "development", "development");
+        repo.merge_feature("card-b", "development", "development");
+        // A branch cut from development, compared with where the cards began.
+        repo.git(&["checkout", "-q", "-b", "clean"]);
+        repo.commit("fix.cs");
+        assert_eq!(
+            repo.changes(&base, &["development"]),
+            (
+                vec![
+                    "card-a.cs".to_string(),
+                    "card-b.cs".to_string(),
+                    "fix.cs".to_string()
+                ],
+                vec![]
+            )
+        );
     }
 
     #[test]

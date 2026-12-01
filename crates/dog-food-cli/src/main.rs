@@ -606,6 +606,7 @@ fn compare(args: ChangesArgs) -> Result<ExitCode, Failure> {
     progress::step(format!("comparing with {base}"));
     let mut run = changes::collect(changes::Request {
         base,
+        configured_base: settings.config.changes.base.clone(),
         root: &root,
         staged: args.staged,
         scope: args
@@ -1006,11 +1007,11 @@ fn run_code(targets: &[mutate::Target], result: &mutation::RunResult, fail: Opti
 fn add_tested_by_changed_tests(
     wanted: &mut Vec<mutate::Wanted>,
     root: &Path,
-    base_commit: &str,
+    run: &changes::ChangesRun,
     settings: &Settings,
     scope: &mut Vec<String>,
 ) -> Result<(), Failure> {
-    let changed: Vec<String> = git::changed_files(root, base_commit, false)
+    let changed: Vec<String> = git::changed_files(root, &run.base_commit, &run.mainlines, false)
         .map_err(usage)?
         .into_iter()
         .map(|c| c.path)
@@ -1076,6 +1077,7 @@ fn changed_functions(
     let run = changes::collect(changes::Request {
         root: &root,
         base,
+        configured_base: settings.config.changes.base.clone(),
         staged: false,
         scope: Scope::Lines,
         fail_on: FailOn::NewOrWorse,
@@ -1096,9 +1098,10 @@ fn changed_functions(
     let warnings = base_warnings.iter().chain(&run.warnings);
     scope.extend(warnings.map(|w| format!("warning: {w}")));
     let mut wanted = mutate::from_changes(&run, &root, args.min_complexity);
-    add_tested_by_changed_tests(&mut wanted, &root, &run.base_commit, settings, scope)?;
+    add_tested_by_changed_tests(&mut wanted, &root, &run, settings, scope)?;
     if args.scope == Some(mutate::Scope::Lines) {
-        let changed = git::changed_files(&root, &run.base_commit, false).map_err(usage)?;
+        let changed =
+            git::changed_files(&root, &run.base_commit, &run.mainlines, false).map_err(usage)?;
         for w in &mut wanted {
             w.lines = changed
                 .iter()
