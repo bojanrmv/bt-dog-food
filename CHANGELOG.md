@@ -4,6 +4,10 @@ What each version changed for people who use `dgf`. A version is not released wi
 
 ## Unreleased
 
+New:
+
+- `dgf mutate --run` type-checks TypeScript mutants, and reports the ones the compiler rejects as *did not compile*, as for C#. Vitest and Jest strip types without checking them, so `{ start: 0 }` -> `{}` ran although a required property is missing, and was listed as a survivor no test can kill. Such mutants no longer count, so a score can change. The check uses the project's own TypeScript (5, 6 or 7) and `tsconfig.json`, in memory, while the tests run without mutants. A note says when mutants could not be checked.
+
 Fixed:
 
 - `dgf mutate` on Angular: the options of a signal `input()`, `model()` or `output()` and the arguments of a query (`viewChild`, `contentChildren`) are no longer mutated. Angular reads them as written, and a mutant there stopped the build.

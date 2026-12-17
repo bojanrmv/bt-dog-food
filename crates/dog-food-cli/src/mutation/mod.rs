@@ -25,6 +25,7 @@ pub mod priority;
 pub mod projects;
 mod sandbox;
 mod scope;
+mod types;
 mod warm;
 mod worker;
 
@@ -585,6 +586,11 @@ pub trait Engine: Sync {
     fn checker(&self, _files: &[sandbox::FileMutants]) -> Option<check::Checker> {
         None
     }
+    /// Starts looking for the mutants in `files` that do not type-check, where
+    /// nothing that builds or runs the tests would say so.
+    fn type_check(&self, _files: &[FileMutants]) -> Result<Option<types::TypeCheck>, String> {
+        Ok(None)
+    }
     /// Whether a mutant that survived its packs runs once more alone before
     /// it counts: other mutants in a pack can leave state behind that hides
     /// it, and this runner has no check that catches that.
@@ -1134,6 +1140,8 @@ fn run_language(
     let mut prepared = prepare(scope, &scope.roots, targets, options, &result.outcomes)?;
     result.prepare += started.elapsed();
     log_start(&prepared, scope, options, started);
+    // It takes about as long as the tests do without mutants, next to them.
+    let types = start_type_check(&prepared, result);
     let built = Instant::now();
     progress(&format!(
         "building the sandbox (preparing it took {:.1} s)",
@@ -1205,13 +1213,16 @@ fn run_language(
     let judged_by_failing = only_failing_reach(&reach);
     note_failing(&reach, judged_by_failing.len(), result);
     reach.set_aside_failing();
-    let unchanged = settle_unchanged(&mut reach, result);
+    settle_unchanged(&mut reach, result);
+    if let Some(types) = types {
+        types.finish(budget, result);
+    }
     let tested = Instant::now();
     let candidates: Vec<usize> = prepared
         .files
         .iter()
         .flat_map(|f| f.mutants.iter().map(|m| m.id))
-        .filter(|id| !unchanged.contains(id))
+        .filter(|id| !result.outcomes.contains_key(id))
         .collect();
     let killers = test_mutants(
         prepared.engine.as_ref(),
@@ -1228,6 +1239,17 @@ fn run_language(
     result.notes.extend(prepared.engine.notes());
     mark_untested(&prepared.files, result, Untested::TestRuns);
     Ok(killer_files(killers, &reach))
+}
+
+/// Starts the type check; a check that cannot start is said in a note.
+fn start_type_check(prepared: &Prepared, result: &mut RunResult) -> Option<types::TypeCheck> {
+    prepared
+        .engine
+        .type_check(&prepared.files)
+        .unwrap_or_else(|err| {
+            result.notes.push(types::not_checked(&err));
+            None
+        })
 }
 
 /// Says that the run without mutants starts, unless the build ended with it
@@ -1304,7 +1326,7 @@ fn build_text(status: &Result<build::Built, String>) -> String {
 }
 
 /// The mutants whose value no test changed: they survive without a run.
-fn settle_unchanged(reach: &mut Reach, result: &mut RunResult) -> BTreeSet<usize> {
+fn settle_unchanged(reach: &mut Reach, result: &mut RunResult) {
     let reaching: HashMap<usize, Vec<String>> = reach
         .probed
         .iter()
@@ -1329,7 +1351,6 @@ fn settle_unchanged(reach: &mut Reach, result: &mut RunResult) -> BTreeSet<usize
             result.reached.insert(*id, tests.clone());
         }
     }
-    unchanged
 }
 
 fn log_end(candidates: &[usize], result: &RunResult, tested: Instant) {
