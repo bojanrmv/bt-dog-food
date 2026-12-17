@@ -128,34 +128,51 @@ pub enum Reply {
 /// What a worker past its limit was doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stuck {
-    /// It kept a processor busy all along, as an endless loop does.
-    Busy,
+    /// It kept a processor busy all along, as an endless loop does. For
+    /// `free` percent of the time another one was free.
+    Busy { free: u8 },
     /// It hardly used the processor while the machine had processors idle:
     /// it waits for something that never comes, and more time would not help.
     Waiting,
     /// It hardly ran on a machine with nothing to spare, even with ten times
-    /// the limit (or its processor time is not known).
-    HeldBack,
+    /// the limit (or its processor time is not known). For `free` percent of
+    /// the time a processor was free.
+    HeldBack { free: u8 },
 }
 
 impl Stuck {
-    /// For the debug log.
-    fn words(self) -> &'static str {
+    /// For how much of its time nothing can have slowed it, in percent (see
+    /// `TestResults::free`). How long a `fresh` process takes to start is
+    /// known less well than how long tests take, so one that is busy may only
+    /// be slow.
+    pub fn free(self, fresh: bool) -> u8 {
         match self {
-            Stuck::Busy => "timed out, busy all along",
-            Stuck::Waiting => "timed out, waiting while processors stood idle",
-            Stuck::HeldBack => "timed out",
+            Stuck::Waiting => 100,
+            Stuck::Busy { free } | Stuck::HeldBack { free } if !fresh => free,
+            Stuck::Busy { .. } | Stuck::HeldBack { .. } => 0,
+        }
+    }
+
+    /// For the debug log.
+    fn words(self) -> String {
+        match self {
+            Stuck::Busy { free } => {
+                format!("timed out, busy all along (another processor free for {free}% of it)")
+            }
+            Stuck::Waiting => "timed out, waiting while processors stood idle".into(),
+            Stuck::HeldBack { .. } => "timed out".into(),
         }
     }
 
     /// From the processor time the request used and the machine left unused.
-    fn of(used: Option<Duration>, spare: Option<Duration>, limit: Duration) -> Stuck {
-        if used.is_some_and(|used| used >= limit) {
-            Stuck::Busy
-        } else if used.is_some() && spare.is_some_and(|spare| spare >= limit) {
-            Stuck::Waiting
-        } else {
-            Stuck::HeldBack
+    /// One that used half of its limit or more was not waiting: a loop on a
+    /// shared processor can end just short of the limit.
+    fn of(used: Option<Duration>, spare: Option<Duration>, limit: Duration, free: u8) -> Stuck {
+        let idle = spare.is_some_and(|spare| spare >= limit);
+        match used {
+            Some(used) if used >= limit || (idle && used * 2 >= limit) => Stuck::Busy { free },
+            Some(_) if idle => Stuck::Waiting,
+            _ => Stuck::HeldBack { free },
         }
     }
 }
@@ -477,11 +494,16 @@ impl Worker {
     }
 
     /// When the request is past its limit: what it was doing.
-    fn over(&self, started: Instant, before: Option<Duration>, limit: Duration) -> Option<Stuck> {
+    fn over(
+        &mut self,
+        started: Instant,
+        before: Option<Duration>,
+        limit: Duration,
+    ) -> Option<Stuck> {
         let used = self.used_since(before);
         let spare = self.spare.so_far();
         exec::past_limit(started.elapsed(), used, spare, limit)
-            .then(|| Stuck::of(used, spare, limit))
+            .then(|| Stuck::of(used, spare, limit, self.spare.free()))
     }
 
     fn used_since(&self, before: Option<Duration>) -> Option<Duration> {
@@ -499,10 +521,10 @@ impl Worker {
         limit: Duration,
         warm: bool,
     ) {
-        let (verdict, rows): (&str, &[Row]) = match reply {
-            Reply::Done(report) => ("done", &report.rows),
+        let (verdict, rows): (String, &[Row]) = match reply {
+            Reply::Done(report) => ("done".into(), &report.rows),
             Reply::TimedOut { why, report } => (why.words(), &report.rows),
-            Reply::Crashed(report) => ("crashed", &report.rows),
+            Reply::Crashed(report) => ("crashed".into(), &report.rows),
         };
         debug!(
             "request",
@@ -657,11 +679,21 @@ mod tests {
     fn a_worker_past_its_limit_is_busy_waiting_or_held_back() {
         let s = |n| Some(Duration::from_secs(n));
         let limit = Duration::from_secs(4);
-        assert_eq!(Stuck::of(s(4), s(0), limit), Stuck::Busy);
-        assert_eq!(Stuck::of(s(1), s(4), limit), Stuck::Waiting);
-        assert_eq!(Stuck::of(s(1), s(3), limit), Stuck::HeldBack);
-        assert_eq!(Stuck::of(s(1), None, limit), Stuck::HeldBack);
-        assert_eq!(Stuck::of(None, s(9), limit), Stuck::HeldBack);
+        assert_eq!(Stuck::of(s(4), s(0), limit, 7), Stuck::Busy { free: 7 });
+        assert_eq!(Stuck::of(s(1), s(4), limit, 7), Stuck::Waiting);
+        assert_eq!(Stuck::of(s(3), s(4), limit, 7), Stuck::Busy { free: 7 });
+        assert_eq!(Stuck::of(s(1), s(3), limit, 7), Stuck::HeldBack { free: 7 });
+        assert_eq!(Stuck::of(s(1), None, limit, 7), Stuck::HeldBack { free: 7 });
+        assert_eq!(Stuck::of(None, s(9), limit, 7), Stuck::HeldBack { free: 7 });
+    }
+
+    #[test]
+    fn a_busy_fresh_process_may_still_be_starting() {
+        let busy = Stuck::Busy { free: 80 };
+        assert_eq!((busy.free(false), busy.free(true)), (80, 0));
+        assert_eq!(Stuck::Waiting.free(true), 100, "it uses no processor");
+        let unknown = Stuck::HeldBack { free: 80 };
+        assert_eq!((unknown.free(false), unknown.free(true)), (80, 0));
     }
 
     #[test]

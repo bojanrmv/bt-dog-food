@@ -4,6 +4,7 @@
 //! they load it. The mutant switches find the running test
 //! through the test framework's `expect` state.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -371,6 +372,7 @@ impl NodeTests {
         let folder = exec::runs_folder(&self.sandbox).join(format!("spare{index}"));
         let (report, log) = (folder.join("report.json"), folder.join("output.log"));
         let first = WarmRun {
+            free: &Cell::default(),
             files: &[],
             env: &[],
             report: &report,
@@ -498,9 +500,11 @@ impl NodeTests {
             // read as the run that used this folder before it.
             let _ = std::fs::remove_file(&report);
             let left = limit.saturating_sub(started.elapsed());
+            let free = Cell::new(0);
             let warm = self.warm_run(
                 project,
                 &WarmRun {
+                    free: &free,
                     files: &files,
                     env,
                     report: &report,
@@ -515,11 +519,14 @@ impl NodeTests {
                     let mut command = self.command(&report, &files, project);
                     command.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
                     let left = limit.saturating_sub(started.elapsed());
-                    exec::run(command, left, &log)?
+                    let (ran, share) = exec::run(command, left, &log)?;
+                    free.set(share);
+                    ran
                 }
             };
             status = worse(status, ran);
             merged.merge(Report::read(&report, &self.package, self.runner));
+            merged.free = merged.free.max(free.get());
             if status == TestRun::TimedOut {
                 break;
             }
@@ -1265,7 +1272,16 @@ impl Engine for NodeTests {
         if status != TestRun::TimedOut && lost_tests(mutant, reach, status, &report) {
             status = TestRun::Crashed;
         }
-        Ok((status, TestResults::of(report.outcome)))
+        let results = TestResults {
+            // How long modules take to load is known less well than how long
+            // tests take: a mutant on meanwhile gets the longer run as well.
+            free: match reach.outside.contains(&mutant) {
+                true => 0,
+                false => report.free,
+            },
+            ..TestResults::of(report.outcome)
+        };
+        Ok((status, results))
     }
 
     fn test_projects(&self) -> Vec<String> {
@@ -1571,6 +1587,8 @@ struct Report {
     /// The run took only the test files that import a mutated file: how many,
     /// of how many.
     narrowed: Option<(usize, usize)>,
+    /// How free the machine was when it timed out (see [`TestResults::free`]).
+    free: u8,
 }
 
 #[derive(Deserialize)]
@@ -1620,6 +1638,7 @@ impl Report {
         self.times.extend(other.times);
         self.queuing.extend(other.queuing);
         self.narrowed = self.narrowed.or(other.narrowed);
+        self.free = self.free.max(other.free);
         if self.first_failure.is_none() {
             self.first_failure = other.first_failure;
         }

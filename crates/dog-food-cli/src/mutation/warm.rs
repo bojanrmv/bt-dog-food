@@ -8,6 +8,7 @@
 //! of the current run. The test processes note their ids, so a run that hangs
 //! stops without the build being lost.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -89,11 +90,15 @@ pub struct WarmRun<'a> {
     pub log: &'a Path,
     /// Its output folder.
     pub folder: &'a Path,
+    /// Set when the run is stopped at its limit: for how much of its time a
+    /// processor was free (see [`exec::Spare::free`]).
+    pub free: &'a Cell<u8>,
 }
 
 enum Waited {
     Line(Line),
-    OverTime,
+    /// Over its limit; for how much of the time a processor was free.
+    OverTime(u8),
     Gone,
 }
 
@@ -216,7 +221,8 @@ impl Warm {
                 Waited::Line(Line::Done(true)) => return Ok(TestRun::Failed),
                 Waited::Line(Line::Refused(reason)) => return Err(reason),
                 Waited::Line(_) => {}
-                Waited::OverTime => {
+                Waited::OverTime(free) => {
+                    run.free.set(free);
                     self.stop_run(&pids);
                     return Ok(TestRun::TimedOut);
                 }
@@ -236,7 +242,7 @@ impl Warm {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if watch.over(self.used()) {
-                return Waited::OverTime;
+                return Waited::OverTime(watch.spare.free());
             }
         }
     }
@@ -353,7 +359,7 @@ fn settle(log: &Path) {
 fn why_refused(waited: Waited) -> String {
     match waited {
         Waited::Line(Line::Refused(reason)) => reason,
-        Waited::OverTime => "no first run in time".into(),
+        Waited::OverTime(_) => "no first run in time".into(),
         _ => "it ended before its first run".into(),
     }
 }
@@ -577,6 +583,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
             let report = self.folder.path().join("report.json");
             let log = self.folder.path().join("log.txt");
             let first = WarmRun {
+                free: &Cell::default(),
                 files: &[],
                 env: &[],
                 report: &report,
@@ -604,6 +611,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
             let files = [file.to_string()];
             warm.run(
                 &WarmRun {
+                    free: &Cell::default(),
                     files: &files,
                     env: &[("WANTED", wanted.to_string())],
                     report: &report,

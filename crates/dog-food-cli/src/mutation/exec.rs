@@ -12,7 +12,9 @@ use crate::discover::absolute;
 
 /// Runs `command` with its output written to `log`; stops it (and the
 /// processes it started) when it runs past `limit`.
-pub fn run(mut command: Command, limit: Duration, log: &Path) -> Result<TestRun, String> {
+/// Also for how much of its time a processor was free when it was stopped (see
+/// [`Spare::free`]).
+pub fn run(mut command: Command, limit: Duration, log: &Path) -> Result<(TestRun, u8), String> {
     let file = std::fs::File::create(log)
         .map_err(|err| format!("could not create {}: {err}", log.display()))?;
     let copy = file.try_clone().map_err(|err| err.to_string())?;
@@ -36,24 +38,25 @@ pub fn output(mut command: Command, limit: Duration) -> Result<Option<(bool, Str
         let _ = stdout.read_to_end(&mut text);
         String::from_utf8_lossy(&text).into_owned()
     });
-    let status = wait(child, limit)?;
+    let (status, _) = wait(child, limit)?;
     let text = reader.join().unwrap_or_default();
     Ok((status != TestRun::TimedOut).then_some((status == TestRun::Passed, text)))
 }
 
 /// Waits for `child`, at most `limit` (see [`past_limit`] for when a run
 /// gets more).
-fn wait(mut child: Child, limit: Duration) -> Result<TestRun, String> {
+fn wait(mut child: Child, limit: Duration) -> Result<(TestRun, u8), String> {
     let started = Instant::now();
-    let spare = Spare::start();
+    let mut spare = Spare::start();
     let job = cpu::Job::of(&child);
     loop {
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
-            return Ok(if status.success() {
+            let status = if status.success() {
                 TestRun::Passed
             } else {
                 TestRun::Failed
-            });
+            };
+            return Ok((status, 0));
         }
         if past_limit(
             started.elapsed(),
@@ -61,8 +64,9 @@ fn wait(mut child: Child, limit: Duration) -> Result<TestRun, String> {
             spare.so_far(),
             limit,
         ) {
+            let free = spare.free();
             kill_tree(&mut child, job.as_ref());
-            return Ok(TestRun::TimedOut);
+            return Ok((TestRun::TimedOut, free));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -90,16 +94,75 @@ pub fn past_limit(
 
 /// The processor time the machine leaves unused from `start` on, on all
 /// its processors together, where that is known.
-#[derive(Debug, Clone, Copy)]
-pub struct Spare(Option<Duration>);
+#[derive(Debug, Clone)]
+pub struct Spare {
+    before: Option<Duration>,
+    free: Free,
+}
 
 impl Spare {
     pub fn start() -> Spare {
-        Spare(super::log::idle_time())
+        let before = super::log::idle_time();
+        Spare {
+            before,
+            free: Free::new(Instant::now(), before.unwrap_or_default()),
+        }
     }
 
-    pub fn so_far(&self) -> Option<Duration> {
-        Some(super::log::idle_time()?.saturating_sub(self.0?))
+    /// Asked again and again while a run goes on: what `free` knows comes
+    /// from these moments.
+    pub fn so_far(&mut self) -> Option<Duration> {
+        let idle = super::log::idle_time()?;
+        self.free.note(Instant::now(), idle);
+        Some(idle.saturating_sub(self.before?))
+    }
+
+    /// For how much of the time since `start` a processor was free, in
+    /// percent: the rest of the time the machine may have held a run back.
+    /// None of it where the machine's idle time is unknown.
+    pub fn free(&self) -> u8 {
+        self.before.map_or(0, |_| self.free.percent())
+    }
+}
+
+/// For how long at least one processor was free. The machine's idle time
+/// alone does not say: several processors idle for a while add up to as much
+/// as one idle all along.
+#[derive(Debug, Clone)]
+struct Free {
+    started: Instant,
+    last: Instant,
+    idle: Duration,
+    time: Duration,
+}
+
+impl Free {
+    /// The machine counts its idle time in steps of up to 16 ms.
+    const STEP: Duration = Duration::from_millis(250);
+
+    fn new(now: Instant, idle: Duration) -> Free {
+        Free {
+            started: now,
+            last: now,
+            idle,
+            time: Duration::ZERO,
+        }
+    }
+
+    /// Takes in the machine's idle time as it is `now`.
+    fn note(&mut self, now: Instant, idle: Duration) {
+        let passed = now.duration_since(self.last);
+        if passed < Free::STEP {
+            return;
+        }
+        self.time += idle.saturating_sub(self.idle).min(passed);
+        (self.last, self.idle) = (now, idle);
+    }
+
+    /// Of the time noted.
+    fn percent(&self) -> u8 {
+        let noted = self.last.duration_since(self.started).as_secs_f64();
+        (self.time.as_secs_f64() * 100.0 / noted.max(0.001)) as u8
     }
 }
 
@@ -721,7 +784,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
-        let status = run(busy, Duration::from_secs(3), &dir.path().join("out.log")).unwrap();
+        let (status, _) = run(busy, Duration::from_secs(3), &dir.path().join("out.log")).unwrap();
         assert_eq!(status, TestRun::TimedOut);
         // Processor time catches up with the wall clock while it loops; a
         // little slack for a busy machine.
@@ -793,9 +856,36 @@ mod tests {
         assert!(!past_limit(s(3), Some(s(3)), Some(s(9)), limit));
     }
 
+    /// For how much of the time a processor was free, given how many were
+    /// idle in each second.
+    fn free_for(idle: &[f64]) -> u8 {
+        let start = Instant::now();
+        let mut free = Free::new(start, Duration::ZERO);
+        let mut total = 0.0;
+        for (second, processors) in idle.iter().enumerate() {
+            total += processors;
+            free.note(
+                start + Duration::from_secs(second as u64 + 1),
+                Duration::from_secs_f64(total),
+            );
+        }
+        free.percent()
+    }
+
+    #[test]
+    fn a_processor_is_free_for_no_longer_than_the_time_that_passed() {
+        assert_eq!(free_for(&[2.5, 3.0, 1.0, 2.0]), 100);
+        assert_eq!(free_for(&[3.0, 3.0, 0.0, 3.0]), 75);
+        assert_eq!(free_for(&[0.0, 0.0, 0.0, 0.0]), 0);
+        // Three idle for half of the time are idle for longer than the run
+        // took, and it had to wait for a processor the other half.
+        assert_eq!(free_for(&[3.0, 3.0, 0.0, 0.0]), 50);
+        assert_eq!(free_for(&[]), 0, "nothing is known yet");
+    }
+
     #[test]
     fn the_machines_idle_time_only_grows() {
-        let spare = Spare::start();
+        let mut spare = Spare::start();
         std::thread::sleep(Duration::from_millis(50));
         if cfg!(any(windows, target_os = "linux")) {
             assert!(spare.so_far().is_some());
