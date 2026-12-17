@@ -112,7 +112,7 @@ The numbers are the product, so most effort goes into tests that pin them.
 2. **Fixtures** (`dog-food-core/tests/fixtures`): sample files where each function states its expected score in a comment, such as `// dgf: 7 cognitive=9`. Adding a case means adding a file.
 3. **Mutant fixtures** (`dog-food-core/tests/mutants`): each line states the mutants it must get.
 4. **The duplication corpus** (`dog-food-dup/tests/corpus`): labelled copies, with their labels checked by running the code. See [accuracy](duplication/accuracy.md).
-5. **End-to-end runs** on small .NET projects.
+5. **End-to-end runs** on small .NET projects and a Vitest package.
 
 ## Tech stack
 
