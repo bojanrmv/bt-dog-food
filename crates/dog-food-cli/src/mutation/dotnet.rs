@@ -16,7 +16,7 @@ use dog_food_core::mutate::members_with_changing_statics;
 use super::exec::{self, fresh_folder, write_plan, Located};
 use super::projects::TestProject;
 use super::sandbox::FileMutants;
-use super::worker::{Pool, Reply, Report, Stuck, Target, Worker};
+use super::worker::{Pool, Reply, Report, Target, Worker};
 use super::{
     check_baseline, failing_tests, progress, Budget, BuildError, Engine, Pack, PackRun, Reach,
     Round, SoloRun, TestResults, TestRun,
@@ -204,11 +204,11 @@ impl Dotnet {
         }
         // What a planned run reported before it timed out still counts.
         if status == TestRun::TimedOut && !matches!(ask, Ask::Plan(..)) {
-            let waited = results.waited;
+            let free = results.free;
             return Ok((
                 status,
                 Results {
-                    waited,
+                    free,
                     ..Results::default()
                 },
             ));
@@ -462,7 +462,7 @@ impl Dotnet {
                 let running = report.running.clone();
                 let mut results = self.results(project, report, planned);
                 results.running = running;
-                results.waited = why == Stuck::Waiting;
+                results.free = why.free(fresh);
                 if planned {
                     // The worker said which mutants took effect with each
                     // result it reported, or its tests noted them in a file.
@@ -1856,8 +1856,8 @@ struct Results {
     running: BTreeSet<String>,
     /// Whether the run reported activation at all (a plan run does).
     activation_known: bool,
-    /// Timed out waiting, with processors idle (see [`TestResults::waited`]).
-    waited: bool,
+    /// How free the machine was when it timed out (see [`TestResults::free`]).
+    free: u8,
 }
 
 impl Results {
@@ -1868,7 +1868,7 @@ impl Results {
             polluted: self.polluted,
             activated: self.activation_known.then_some(self.activated),
             running: self.running,
-            waited: self.waited,
+            free: self.free,
             ..TestResults::default()
         }
     }
@@ -1883,7 +1883,7 @@ impl Results {
         self.activated.extend(other.activated);
         self.running.extend(other.running);
         self.activation_known |= other.activation_known;
-        self.waited |= other.waited;
+        self.free = self.free.max(other.free);
         self.walls.extend(other.walls);
     }
 }

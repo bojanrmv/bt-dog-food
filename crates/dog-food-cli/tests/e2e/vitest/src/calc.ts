@@ -20,3 +20,13 @@ export function half(value: number): number {
 export function firstPage(): Page {
   return { start: 0 };
 }
+
+/** Never ends when the step is added. */
+export function count(distance: number, step: number): number {
+  let steps = 0;
+  while (distance > 0) {
+    distance -= step;
+    steps += 1;
+  }
+  return steps;
+}

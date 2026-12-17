@@ -148,6 +148,17 @@ impl Timeouts {
         };
         (startup + time).mul_f64(self.factor) + self.extra
     }
+
+    /// Whether a run stopped at its `limit` had what it normally needs, with
+    /// a processor free for `free` percent of its time: the time its tests
+    /// take without mutants, and a quarter of the extra time. Then it is endless,
+    /// or so slow by itself that it counts as that.
+    fn is_endless(&self, limit: Duration, free: u8) -> bool {
+        let normal = limit
+            .saturating_sub(self.extra)
+            .div_f64(self.factor.max(1.0));
+        free > 0 && limit.mul_f64(f64::from(free) / 100.0) >= normal + self.extra / 4
+    }
 }
 
 /// When the run has to stop (`--max-minutes`).
@@ -449,10 +460,10 @@ pub struct TestResults {
     pub timed_out: bool,
     /// Tests that had started and not reported when it stopped.
     pub running: BTreeSet<String>,
-    /// It stopped at its time limit having hardly used the processor while
-    /// the machine had processors idle: it waited for something that never
-    /// came (a lock, a task nobody completes), and a longer run would too.
-    pub waited: bool,
+    /// When it stopped at its time limit: for how much of its time nothing can
+    /// have slowed it, in percent. A processor was free then, or it waited for
+    /// something that never came (a lock, a task nobody completes).
+    pub free: u8,
 }
 
 impl TestResults {
@@ -2130,26 +2141,46 @@ impl<'a> Runner<'a> {
                             |run| run.0 == TestRun::TimedOut,
                         )
                     };
-                    let mut tag = format!("s{id}{}", if fresh { "-fresh" } else { "" });
-                    let mut run = solo(limit, &tag);
-                    // A busy machine makes slow runs, not endless ones: a
-                    // timeout counts only when a run with four times the time
-                    // (and at least 30 s more) also times out. (A run's
-                    // processor time cannot tell the two apart: parallel
-                    // tests, JIT and GC use processor time on many threads.)
-                    // Not for a run that waited with processors idle: no
-                    // machine held that one back.
-                    if matches!(&run, Ok(Ran::Done((TestRun::TimedOut, r))) if !r.waited) {
-                        let longer = (limit * 4).max(limit + Duration::from_secs(30));
-                        self.again
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        tag.push_str("-again");
-                        run = solo(longer, &tag);
-                    }
+                    let tag = format!("s{id}{}", if fresh { "-fresh" } else { "" });
+                    let (run, tag) = self.confirmed(limit, tag, solo);
                     (id, run, tag)
                 })
                 .collect()
         })
+    }
+
+    /// A solo run and the tag of its last attempt. A busy machine makes slow
+    /// runs, not endless ones: a timeout counts only when a run with four
+    /// times the time (and at least 30 s more) also times out. (A run's
+    /// processor time cannot tell the two apart: parallel tests, JIT and GC
+    /// use processor time on many threads.) Not for a run that had a
+    /// processor free for longer than its tests take: no machine held that
+    /// one back. When one was free for a part of that, the machine may be
+    /// quieter by now: the same limit again can settle it.
+    fn confirmed(
+        &self,
+        limit: Duration,
+        mut tag: String,
+        solo: impl Fn(Duration, &str) -> Result<Ran<SoloRun>, String>,
+    ) -> (Result<Ran<SoloRun>, String>, String) {
+        let mut run = solo(limit, &tag);
+        let longer = (limit * 4).max(limit + Duration::from_secs(30));
+        for (more, name) in [(limit, "-again"), (longer, "-longer")] {
+            let free = match &run {
+                Ok(Ran::Done((TestRun::TimedOut, r))) => r.free,
+                _ => break,
+            };
+            if self.timeouts.is_endless(limit, free) {
+                break;
+            }
+            if free > 0 || more > limit {
+                self.again
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tag.push_str(name);
+                run = solo(more, &tag);
+            }
+        }
+        (run, tag)
     }
 
     /// Starts `run` only while there is budget left, and drops its result
@@ -2702,6 +2733,52 @@ mod tests {
                 .insert(test.to_string(), Duration::from_millis(10 * (i as u64 + 1)));
         }
         reach
+    }
+
+    #[test]
+    fn a_stopped_run_is_endless_when_a_processor_was_free_for_longer_than_it_needs() {
+        let timeouts = Timeouts::default();
+        let s = Duration::from_secs;
+        // Tests of no time: the limit is the extra 5 s.
+        assert!(timeouts.is_endless(s(5), 25));
+        assert!(!timeouts.is_endless(s(5), 24));
+        // Tests of 60 s, with a limit of 95 s: held back for half of it, they
+        // would not have ended either.
+        assert!(!timeouts.is_endless(s(95), 50));
+        assert!(timeouts.is_endless(s(95), 70));
+        assert!(!timeouts.is_endless(Duration::ZERO, 0), "nothing is known");
+        let none = Timeouts {
+            factor: 1.0,
+            extra: Duration::ZERO,
+        };
+        assert!(!none.is_endless(s(5), 99));
+    }
+
+    #[test]
+    fn a_timeout_is_run_again_with_more_time_unless_nothing_slowed_it() {
+        for (free, runs) in [(100, 1), (0, 2), (10, 3)] {
+            let fake = Fake {
+                pack: Box::new(|_| Ok(None)),
+                solo: Box::new(move |_| {
+                    let results = TestResults {
+                        free,
+                        ..TestResults::default()
+                    };
+                    Ok((TestRun::TimedOut, results))
+                }),
+                calls: std::sync::Mutex::new(Vec::new()),
+                stateful: Vec::new(),
+            };
+            let reach = timed_reach(&[(4, &["A"])]);
+            let options = options(std::path::Path::new("."));
+            let mut result = RunResult::default();
+            test_mutants(&fake, &[4], &reach, &options, &mut result).unwrap();
+            let calls = fake.calls.lock().unwrap();
+            let solos = calls.iter().filter(|c| c.starts_with("s4")).count();
+            assert_eq!(solos, runs, "{calls:?}");
+            assert_eq!(result.outcomes[&4], Outcome::Timeout);
+            assert_eq!(result.retries, runs - 1);
+        }
     }
 
     #[test]

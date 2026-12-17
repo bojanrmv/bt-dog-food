@@ -65,6 +65,10 @@ fn mutation_runs_on_a_vitest_package() {
     let page = mutant(&report, "firstPage", 21, "{ start: 0 } -> {}");
     assert_eq!(page["outcome"], "compile-error", "{page}");
 
+    // An endless loop is stopped, and the runner goes on with the rest.
+    assert_eq!(outcome(&report, "count", 28, "-= -> +="), "timeout");
+    assert_eq!(outcome(&report, "count", 29, "+= -> -="), "killed");
+
     // Reached while the module loads, outside any test: a run of its own
     // has the mutant on from the start, and the test that reads the value
     // kills it. Nothing reads the second value.
