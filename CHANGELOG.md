@@ -13,6 +13,7 @@ Fixed:
 - `dgf mutate` with Vitest and `ng test`: a test run's time limit counts every test of the test files it runs, not only the tests it is for. In a large test file almost half of the runs hit the limit and ran again.
 - `dgf dup --changes`: when changed files are test code, which is not scanned without `--tests`, the scope line says so and how many. A branch that only changed tests no longer reads as having no copies.
 - `dgf mutate` on TypeScript: a run that was cut off, by its time limit or by `--max-minutes`, no longer turns a killed mutant into a survivor. This could happen to a mutant reached while modules load (a module-level constant), whose verdict then depended on the load of the machine. When the budget ends in the middle of its runs, the mutant is listed as not tested.
+- `dgf mutate` on TypeScript: a mutant is a survivor only when every test file that loads it reported its tests, and the tests finished. A test whose process went away in the middle no longer counts as passed, and a mutant that stops a test file from loading is a *runtime error* also when another test file passes.
 
 ## 0.1.8
 

@@ -489,7 +489,7 @@ impl NodeTests {
                 }
             };
             status = worse(status, ran);
-            merged.merge(Report::read(&report, &self.package));
+            merged.merge(Report::read(&report, &self.package, self.runner));
             if status == TestRun::TimedOut {
                 break;
             }
@@ -835,12 +835,14 @@ fn with_every_test(
     runner: Runner,
     run: &mut impl FnMut(&[String], bool) -> Result<(TestRun, Report), String>,
 ) -> Result<(TestRun, Report), String> {
-    let (status, report) = run(&[], true)?;
+    let (status, mut report) = run(&[], true)?;
     let failed = newly_failing(&report, reach);
     if status == TestRun::TimedOut || failed.is_empty() {
         return Ok((status, report));
     }
-    run(&files_holding(&failed, &report.home, runner), true)
+    let (status, again) = run(&files_holding(&failed, &report.home, runner), true)?;
+    report.merge(again);
+    Ok((status, report))
 }
 
 /// Which of the `failed` tests fail with no mutant too; `None` when a run was
@@ -975,6 +977,23 @@ fn needs_every_test(mutant: usize, files: &[String], report: &Report, reach: &Re
         .iter()
         .any(|(test, passed)| !*passed && !reach.failing.contains(test));
     reach.outside.contains(&mutant) && !files.is_empty() && !noticed
+}
+
+/// Whether tests the mutant's own run was for did not report. The runner runs
+/// every test of the files it is given, so a test file that loads the mutant
+/// and reports nothing did not load, and a failed run without one of the tests
+/// that reach the mutant lost its process. (A run that passed only names a
+/// test differently, from a value the mutant changed.)
+fn lost_tests(mutant: usize, reach: &Reach, status: TestRun, report: &Report) -> bool {
+    let slashes = |file: &String| file.replace('\\', "/");
+    let reported: HashSet<String> = report.home.values().map(slashes).collect();
+    let with_tests: HashSet<String> = reach.home.values().map(slashes).collect();
+    let loaded = reach.outside_files.get(&mutant).into_iter().flatten();
+    let mut tests = reach.by_mutant.get(&mutant).into_iter().flatten();
+    loaded
+        .map(slashes)
+        .any(|file| with_tests.contains(&file) && !reported.contains(&file))
+        || (status == TestRun::Failed && tests.any(|t| !report.outcome.contains_key(t)))
 }
 
 /// A test's name as the frameworks spell it: "describe > test" (Vitest) and
@@ -1190,17 +1209,9 @@ impl Engine for NodeTests {
                 },
             )?;
         }
-        // The runner runs every test of the files, so a failed run with a
-        // reaching test missing lost its worker.
-        let missing = reach
-            .by_mutant
-            .get(&mutant)
-            .is_some_and(|tests| tests.iter().any(|t| !report.outcome.contains_key(t)));
-        let status = if status == TestRun::Failed && missing {
-            TestRun::Crashed
-        } else {
-            status
-        };
+        if status != TestRun::TimedOut && lost_tests(mutant, reach, status, &report) {
+            status = TestRun::Crashed;
+        }
         Ok((status, TestResults::of(report.outcome)))
     }
 
@@ -1520,6 +1531,15 @@ struct JsonTest {
     duration: Option<f64>,
 }
 
+impl JsonTest {
+    /// Vitest calls a test `pending` that was queued or started and never
+    /// ended, because its process went away: it says nothing. Jest calls a
+    /// skipped test that.
+    fn finished(&self, runner: Runner) -> bool {
+        runner == Runner::Jest || self.status != "pending"
+    }
+}
+
 impl Report {
     /// Another run's results added to these.
     fn merge(&mut self, other: Report) {
@@ -1532,7 +1552,7 @@ impl Report {
         }
     }
 
-    fn read(path: &Path, package: &Path) -> Report {
+    fn read(path: &Path, package: &Path, runner: Runner) -> Report {
         let parsed: Option<JsonReport> = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok());
@@ -1548,8 +1568,8 @@ impl Report {
                 });
             }
             report.note_queuing(&file);
-            for test in file.tests {
-                report.add(&test, &home);
+            for test in file.tests.iter().filter(|t| t.finished(runner)) {
+                report.add(test, &home);
             }
         }
         report
@@ -1727,6 +1747,92 @@ process.exit(1);
     }
 
     #[test]
+    fn a_test_file_that_did_not_load_is_missed() {
+        let mut reach = Reach {
+            home: HashMap::from([
+                ("a".to_string(), "src\\a.test.ts".to_string()),
+                ("b".to_string(), "src/b.test.ts".to_string()),
+            ]),
+            ..Reach::default()
+        };
+        let files = ["src/a.test.ts", "src/b.test.ts", "src/empty.test.ts"];
+        reach
+            .outside_files
+            .insert(1, files.map(String::from).into());
+        let report = |files: &[(&str, &str)]| Report {
+            outcome: files.iter().map(|(t, _)| (t.to_string(), true)).collect(),
+            home: files
+                .iter()
+                .map(|(t, f)| (t.to_string(), f.to_string()))
+                .collect(),
+            ..Report::default()
+        };
+        let both = report(&[("a", "src/a.test.ts"), ("b", "src/b.test.ts")]);
+        let one = report(&[("b", "src/b.test.ts")]);
+        assert!(
+            !lost_tests(1, &reach, TestRun::Passed, &both),
+            "the third has no tests without the mutant either"
+        );
+        assert!(lost_tests(1, &reach, TestRun::Failed, &one));
+        assert!(lost_tests(1, &reach, TestRun::Passed, &one));
+        assert!(!lost_tests(2, &reach, TestRun::Failed, &one));
+        // A test that reaches the mutant while it runs.
+        reach.by_mutant.insert(2, BTreeSet::from(["a".to_string()]));
+        assert!(lost_tests(2, &reach, TestRun::Failed, &one));
+        assert!(!lost_tests(2, &reach, TestRun::Failed, &both));
+        assert!(
+            !lost_tests(2, &reach, TestRun::Passed, &one),
+            "its name changed"
+        );
+    }
+
+    #[test]
+    fn a_test_that_never_ended_is_not_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        std::fs::write(
+            &path,
+            r#"{"testResults": [{"name": "a.test.ts", "assertionResults": [{"title": "cut", "status": "pending"}, {"title": "left out", "status": "skipped"}]}]}"#,
+        )
+        .unwrap();
+        let read = Report::read(&path, dir.path(), Runner::Vitest);
+        assert_eq!(read.outcome, HashMap::from([("left out".into(), true)]));
+        // Jest's word for a skipped test.
+        let read = Report::read(&path, dir.path(), Runner::Jest);
+        assert!(read.outcome["cut"]);
+    }
+
+    #[test]
+    fn a_kill_among_every_test_has_to_hold_in_its_own_file() {
+        let results = [
+            report_of(&[("order", false), ("other", true)]),
+            report_of(&[("order", true)]),
+        ];
+        let mut results = results.into_iter();
+        let (status, report) = settle_outside(
+            true,
+            &Reach::default(),
+            Runner::Vitest,
+            (TestRun::Passed, Report::default()),
+            |_, mutated| {
+                assert!(mutated);
+                let report = results.next().unwrap();
+                let failed = report.outcome.values().any(|passed| !passed);
+                let status = if failed {
+                    TestRun::Failed
+                } else {
+                    TestRun::Passed
+                };
+                Ok((status, report))
+            },
+        )
+        .unwrap();
+        assert_eq!(status, TestRun::Passed);
+        assert_eq!(report.outcome.len(), 2, "what the other files said stays");
+        assert!(report.outcome["order"]);
+    }
+
+    #[test]
     fn a_large_run_is_worth_more_test_runners_a_small_one_is_not() {
         assert_eq!(spares_for(55, 3), 0, "a branch's mutants");
         assert_eq!(spares_for(150, 3), 1);
@@ -1785,7 +1891,7 @@ process.exit(1);
             format!(r#"{{"testResults": [{{"name": "{name}", "assertionResults": {tests}}}]}}"#),
         )
         .unwrap();
-        let read = Report::read(&report, dir.path());
+        let read = Report::read(&report, dir.path(), Runner::Vitest);
         assert_eq!(
             read.queuing,
             HashSet::from(["s > a".to_string(), "s a".to_string()])
@@ -1858,7 +1964,7 @@ process.exit(1);
         }]});
         let path = dir.path().join("report.json");
         std::fs::write(&path, json.to_string()).unwrap();
-        let report = Report::read(&path, dir.path());
+        let report = Report::read(&path, dir.path(), Runner::Vitest);
         assert!(report.outcome.is_empty());
         let failure = report.first_failure.unwrap();
         assert!(
@@ -1880,7 +1986,7 @@ process.exit(1);
         }]});
         let path = dir.path().join("report.json");
         std::fs::write(&path, json.to_string()).unwrap();
-        let report = Report::read(&path, dir.path());
+        let report = Report::read(&path, dir.path(), Runner::Vitest);
         assert!(report.outcome["math > adds"]);
         assert!(!report.outcome["math divides"]);
         assert_eq!(
