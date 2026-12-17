@@ -360,7 +360,7 @@ fn main() -> ExitCode {
         Command::Skill { action } => skill(action),
         Command::Init => init(),
         Command::Vscode { output } => vscode(output),
-        Command::Duplication(args) => return duplication(args),
+        Command::Duplication(args) => duplication(args),
     };
     result.unwrap_or_else(|(code, message)| {
         progress::finish();
@@ -369,17 +369,23 @@ fn main() -> ExitCode {
     })
 }
 
-/// `dgf duplication`: `dgf-dup`, with the coverage reports dgf.toml names
-/// when none are given.
-fn duplication(mut args: dog_food_dup::cli::Args) -> ExitCode {
+/// `dgf duplication`: `dgf-dup`, without what dgf.toml excludes, and with the
+/// coverage reports it names when none are given.
+fn duplication(mut args: dog_food_dup::cli::Args) -> Result<ExitCode, Failure> {
     let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if let Some(file) = config::find(&here).filter(|_| !args.has_coverage()) {
-        if let Ok(found) = config::load(&file) {
-            let dir = file.parent().unwrap_or(&here);
+    if let Some(file) = config::find(&here) {
+        let found = config::load(&file).map_err(usage)?;
+        let dir = file.parent().unwrap_or(&here);
+        if !args.has_coverage() {
             args.set_coverage(found.coverage.paths.iter().map(|p| dir.join(p)).collect());
         }
+        let mut excludes = Excludes::default();
+        excludes.add(dir, &found.analyze.exclude).map_err(usage)?;
+        args.leave_out(std::sync::Arc::new(move |path, is_dir| {
+            excludes.is_excluded(path, is_dir)
+        }));
     }
-    dog_food_dup::cli::run_args(&args)
+    Ok(dog_food_dup::cli::run_args(&args))
 }
 
 type Failure = (u8, String);

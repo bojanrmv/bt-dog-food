@@ -4,6 +4,9 @@
 //   dgf-dup-cs [paths...] --compare Type.Method Type.Method
 //   dgf-dup-cs --check          (compile checks for dgf mutate: Check.cs)
 //
+// With --paths-stdin, the paths are the first line on stdin, a JSON list:
+// dgf-dup sends the files it found this way, so both scan the same ones.
+//
 // With --regions, after the report it reads [{file, startLine, endLine}] on
 // stdin and writes, for each, what the lines take and give if extracted
 // (Regions.cs): dgf-dup sends its syntactic C# copies this way.
@@ -113,8 +116,9 @@ sealed record Options(List<string> Paths, string Root, bool Tests, string? Outpu
         var errors = list.Remove("--errors");
         var confirm = list.Remove("--confirm");
         var regions = list.Remove("--regions");
+        var listed = list.Remove("--paths-stdin") ? Input.Paths() : null;
         var compare = TakeTwo(list, "--compare");
-        return new Options(list.Count == 0 ? ["."] : list, Path.GetFullPath(root), tests, output, explain, timings, errors, confirm, compare, regions);
+        return new Options(listed ?? (list.Count == 0 ? ["."] : list), Path.GetFullPath(root), tests, output, explain, timings, errors, confirm, compare, regions);
     }
 
     /// <summary>A flag's two values, taken out of the list; null when it is not there.</summary>
@@ -129,6 +133,18 @@ sealed record Options(List<string> Paths, string Root, bool Tests, string? Outpu
         list.RemoveRange(at, 3);
         return values;
     }
+}
+
+/// <summary>What dgf-dup sends on stdin, in UTF-8 whatever the console's code page is.</summary>
+static class Input
+{
+    static readonly StreamReader Reader = new(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
+
+    /// <summary>The first line: a JSON list of paths. One deleted since is left out.</summary>
+    public static List<string> Paths() =>
+        (JsonSerializer.Deserialize<List<string>>(Reader.ReadLine() ?? "[]") ?? []).Where(Path.Exists).ToList();
+
+    public static string Rest() => Reader.ReadToEnd();
 }
 
 /// <summary>

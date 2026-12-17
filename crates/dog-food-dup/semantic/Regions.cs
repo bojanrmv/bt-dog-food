@@ -24,7 +24,7 @@ public static class Regions
 {
     public static void Answer(Workspace workspace, string root)
     {
-        var regions = JsonSerializer.Deserialize<List<Region>>(Console.In.ReadToEnd(), Options) ?? [];
+        var regions = JsonSerializer.Deserialize<List<Region>>(Input.Rest(), Options) ?? [];
         var trees = workspace.Scanned.ToDictionary(
             s => Path.GetRelativePath(root, s.Tree.FilePath).Replace('\\', '/'),
             s => s,
