@@ -7,6 +7,7 @@ What each version changed for people who use `dgf`. A version is not released wi
 New:
 
 - `dgf mutate --run` type-checks TypeScript mutants, and reports the ones the compiler rejects as *did not compile*, as for C#. Vitest and Jest strip types without checking them, so `{ start: 0 }` -> `{}` ran although a required property is missing, and was listed as a survivor no test can kill. Such mutants no longer count, so a score can change. The check uses the project's own TypeScript (5, 6 or 7) and `tsconfig.json`, in memory, while the tests run without mutants. A note says when mutants could not be checked.
+- `dgf mutate --run` with Vitest runs only the test files that import a mutated file, directly or through other modules, where it ran every test of the package first. In a package with 151 test files, mutating a file that one of them imports takes 4 s where it took 42 s. Test files whose imports cannot be told run as well (an import with a computed path, say), and every test runs when a setup file imports a mutated file or no test file does. A note says how many ran.
 
 Fixed:
 
