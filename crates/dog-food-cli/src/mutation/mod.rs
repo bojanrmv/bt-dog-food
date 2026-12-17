@@ -247,6 +247,8 @@ pub struct RunResult {
     pub reached: HashMap<usize, Vec<String>>,
     /// Per tested mutant, the files of every test that reaches it.
     pub reached_files: HashMap<usize, BTreeSet<String>>,
+    /// Per survivor this run tested: the tests that ran with it and passed.
+    pub passed: HashMap<usize, BTreeSet<String>>,
     /// With `--rerun-survivors`: the survivors the cache had that this run
     /// tested again.
     pub retested: BTreeSet<usize>,
@@ -1220,6 +1222,7 @@ fn run_language(
     )?;
     result.mutants += tested.elapsed();
     log_end(&candidates, result, tested);
+    log_survivors(&prepared.files, &reach, result);
     untested_by_skipped(&prepared, &candidates, result);
     untested_by_failing(judged_by_failing, result);
     result.notes.extend(prepared.engine.notes());
@@ -1353,6 +1356,71 @@ fn log_end(candidates: &[usize], result: &RunResult, tested: Instant) {
     }
 }
 
+/// One line per survivor this run found, with the tests that let it live.
+fn log_survivors(files: &[FileMutants], reach: &Reach, result: &RunResult) {
+    for file in files {
+        for mutant in &file.mutants {
+            if result.outcomes.get(&mutant.id) == Some(&Outcome::Survived) {
+                let ran = result.passed.get(&mutant.id);
+                debug!("survivor", "{}", survivor_line(file, mutant, ran, reach));
+            }
+        }
+    }
+}
+
+/// Most tests or files a survivor's line names.
+const NAMED_TESTS: usize = 50;
+
+/// Where a survivor is, and the tests that ran with it (`ran`; `None` when it
+/// needed no run), those that reach it apart.
+fn survivor_line(
+    file: &FileMutants,
+    mutant: &dog_food_core::Mutant,
+    ran: Option<&BTreeSet<String>>,
+    reach: &Reach,
+) -> String {
+    let change = format!(
+        "mutant {} {}:{}:{} {:?} -> {:?} ({})",
+        mutant.id,
+        file.relative.to_string_lossy().replace('\\', "/"),
+        mutant.line,
+        mutant.column,
+        mutant.original,
+        mutant.replacement,
+        mutant.mutator
+    );
+    let Some(ran) = ran else {
+        return format!("{change}: no run, its value never differed from the original's in any test that reaches it");
+    };
+    let homes: BTreeSet<&String> = ran.iter().filter_map(|t| reach.home.get(t)).collect();
+    let none = BTreeSet::new();
+    let reaching = reach.by_mutant.get(&mutant.id).unwrap_or(&none);
+    let mut line = format!(
+        "{change}: {} tests ran and passed, in {}; of those that reach it: {}",
+        one_spelling(ran).len(),
+        some_of(&homes.into_iter().collect::<Vec<_>>()),
+        some_of(&one_spelling(&(reaching & ran)))
+    );
+    let missing = reaching - ran;
+    if !missing.is_empty() {
+        line.push_str(&format!(
+            "; did not run: {}",
+            some_of(&one_spelling(&missing))
+        ));
+    }
+    line
+}
+
+/// The first `NAMED_TESTS` of `names`, and how many more there are.
+fn some_of(names: &[&String]) -> String {
+    let shown: Vec<&str> = names.iter().take(NAMED_TESTS).map(|n| n.as_str()).collect();
+    match names.len() - shown.len() {
+        0 if names.is_empty() => "none".to_string(),
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 /// Each test home's (project or file) time in the baseline run, slowest
 /// first: its tests plus its startup. Shows which project a long run waits on.
 fn home_times(reach: &Reach) -> String {
@@ -1441,15 +1509,12 @@ fn note_failing(reach: &Reach, lost: usize, result: &mut RunResult) {
 /// `tests` with a name stored in both frameworks' spellings ("a > b" and
 /// "a b") given once.
 fn one_spelling(tests: &BTreeSet<String>) -> Vec<&String> {
-    tests
+    let twice: HashSet<String> = tests
         .iter()
-        .filter(|test| {
-            test.contains(" > ")
-                || !tests
-                    .iter()
-                    .any(|other| other.contains(" > ") && other.replace(" > ", " ") == **test)
-        })
-        .collect()
+        .filter(|test| test.contains(" > "))
+        .map(|test| test.replace(" > ", " "))
+        .collect();
+    tests.iter().filter(|test| !twice.contains(*test)).collect()
 }
 
 /// Every mutant of `files` without an outcome was left untested at `step`.
@@ -1537,6 +1602,7 @@ fn test_mutants(
     result.test_runs += started;
     result.retries += retries;
     note_partial(&reached, reach, &tried, result);
+    note_passed(tried, result);
     Ok(killers)
 }
 
@@ -1568,6 +1634,16 @@ fn solo_done(
         }
     }
     None
+}
+
+/// The tests that a survivor of the packs alone passed: a run of its own,
+/// where there was one, said more.
+fn note_passed(tried: HashMap<usize, BTreeSet<String>>, result: &mut RunResult) {
+    for (id, tests) in tried {
+        if result.outcomes.get(&id) == Some(&Outcome::Survived) {
+            result.passed.entry(id).or_insert(tests);
+        }
+    }
 }
 
 /// The evidence a reached mutant has when it was left undecided: the tests
@@ -1781,6 +1857,11 @@ fn solo_result(
         .flatten()
     {
         result.crash_reasons.insert(id, reason);
+    }
+    if outcome == Outcome::Survived {
+        let passed = run.1.outcome.iter().filter(|(_, passed)| **passed);
+        let passed = passed.map(|(test, _)| test.clone()).collect();
+        result.passed.insert(id, passed);
     }
     result.outcomes.insert(id, outcome);
     Some(killed_by)
@@ -2262,6 +2343,38 @@ mod tests {
             .map(String::from)
             .into();
         assert_eq!(one_spelling(&tests), ["a > b", "c > d", "plain"]);
+    }
+
+    #[test]
+    fn a_survivors_line_tells_which_tests_ran() {
+        let source = "export const on = (a: number) => a > 1;\n";
+        let mut mutants =
+            dog_food_core::mutate::mutants(source, dog_food_core::Language::TypeScript).unwrap();
+        mutants.retain(|m| m.replacement == ">=");
+        let mutant = dog_food_core::Mutant {
+            id: 7,
+            ..mutants.remove(0)
+        };
+        let file = FileMutants {
+            relative: PathBuf::from("src").join("on.ts"),
+            source: source.into(),
+            mutants: Vec::new(),
+            functions: Vec::new(),
+        };
+        let mut reach = reach(&[(7, &["s > a", "s a", "late"])]);
+        for test in ["s > a", "s a", "other"] {
+            reach.home.insert(test.into(), "on.test.ts".into());
+        }
+        let ran = set(&["s > a", "s a", "other"]);
+        assert_eq!(
+            survivor_line(&file, &mutant, Some(&ran), &reach),
+            "mutant 7 src/on.ts:1:36 \">\" -> \">=\" (relational): 2 tests ran and passed, in on.test.ts; of those that reach it: s > a; did not run: late"
+        );
+        let line = survivor_line(&file, &mutant, None, &reach);
+        assert!(line.contains("no run"), "{line}");
+        let many: Vec<String> = (0..60).map(|n| n.to_string()).collect();
+        let shown = some_of(&many.iter().collect::<Vec<_>>());
+        assert!(shown.ends_with("49 and 10 more"), "{shown}");
     }
 
     #[test]
