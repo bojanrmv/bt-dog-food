@@ -20,6 +20,7 @@ Fixed:
 - `dgf mutate` on TypeScript: a run that was cut off, by its time limit or by `--max-minutes`, no longer turns a killed mutant into a survivor. This could happen to a mutant reached while modules load (a module-level constant), whose verdict then depended on the load of the machine. When the budget ends in the middle of its runs, the mutant is listed as not tested.
 - `dgf mutate` on TypeScript: a mutant is a survivor only when every test file that loads it reported its tests, and the tests finished. A test whose process went away in the middle no longer counts as passed, and a mutant that stops a test file from loading is a *runtime error* also when another test file passes.
 - `dgf mutate --run`: the debug log (`dgf-mutate.log`) has a line for every survivor the run found: where it is, the tests that ran with it and passed, and any test that reaches it and did not run.
+- `serde_json`, which reads and writes `dgf`'s JSON, is updated to 1.0.157 for three security advisories: [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) and [0659](https://rustsec.org/advisories/RUSTSEC-2026-0659).
 
 ## 0.1.8
 
