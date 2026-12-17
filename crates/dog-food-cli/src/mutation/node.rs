@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use super::exec::{self, error_location, fresh_folder, lines_in, write_plan, Located};
 use super::sandbox::FileMutants;
+use super::types::{self, TypeCheck};
 use super::warm::{self, Started, Warm, WarmRun};
 use super::{
     check_baseline, failing_tests, Budget, BuildError, Engine, Pack, PackRun, Reach, Round,
@@ -1117,6 +1118,10 @@ impl Engine for NodeTests {
         } else {
             Err(BuildError::Errors(errors))
         }
+    }
+
+    fn type_check(&self, files: &[FileMutants]) -> Result<Option<TypeCheck>, String> {
+        types::start(&self.sandbox, &self.package, files)
     }
 
     /// An error outside every function, on a line without mutants, is in a
