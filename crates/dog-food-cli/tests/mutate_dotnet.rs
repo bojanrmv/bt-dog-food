@@ -121,6 +121,19 @@ fn outcome<'a>(report: &'a Value, function: &str, line: u64, change: &str) -> &'
         .unwrap_or("none")
 }
 
+/// The guard of a value cached once per process: a warm process, where an
+/// earlier run filled the value, hides these mutants.
+fn guard_mutants_are_killed(report: &Value) {
+    for change in [
+        "doubled < 0 -> false",
+        "doubled < 0 -> !(doubled < 0)",
+        "< -> >",
+    ] {
+        let found = outcome(report, "Calc.Doubled", 43, change);
+        assert_eq!(found, "killed", "{change}: {report}");
+    }
+}
+
 fn mutant<'a>(report: &'a Value, function: &str, line: u64, change: &str) -> &'a Value {
     let (original, replacement) = change.split_once(" -> ").unwrap_or((change, ""));
     let functions = report["functions"].as_array().unwrap();
@@ -257,6 +270,7 @@ fn mutation_runs_on_a_testing_platform_app() {
     // of the two tests runs first in the pack differs between runs; the
     // outcomes must not.
     assert_eq!(outcome(&report, "Calc.Doubled", 45, "* -> /"), "killed");
+    guard_mutants_are_killed(&report);
     assert_eq!(
         outcome(&report, "Calc.Scaled", 53, ">= -> >"),
         "survived",
@@ -299,6 +313,7 @@ fn mutation_runs_in_sets_on_xunit_v3() {
         "{report}"
     );
     assert_eq!(outcome(&report, "Calc.Doubled", 45, "* -> /"), "killed");
+    guard_mutants_are_killed(&report);
     assert_eq!(
         outcome(&report, "Calc.Scaled", 53, ">= -> >"),
         "survived",

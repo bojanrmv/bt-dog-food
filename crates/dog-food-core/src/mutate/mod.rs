@@ -11,6 +11,7 @@ mod csharp;
 mod literal;
 mod pattern;
 mod rust;
+mod statics;
 mod suppress;
 mod typescript;
 
@@ -21,6 +22,7 @@ use tree_sitter::Node;
 
 use crate::{Error, Language};
 
+pub use statics::members_with_changing_statics;
 pub use suppress::Suppression;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

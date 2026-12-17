@@ -2,6 +2,12 @@
 
 What each version changed for people who use `dgf`. A version is not released without a section here: CI and the release workflow check it, and the section becomes the notes of the GitHub release ([releasing](docs/releasing.md)). Links inside a section are full URLs, because the release page shows it too.
 
+## Unreleased
+
+Fixed:
+
+- `dgf mutate` on C#: a mutant in code that uses a static value filled on first use (`if (cached < 0) { cached = ...; }`) is no longer listed as a survivor because an earlier test run in the same process had filled it, and its verdict no longer changes from run to run. Such mutants run in a fresh process before they count as survivors. The static has to be in the same file.
+
 ## 0.1.9
 
 New:
