@@ -218,36 +218,38 @@ fn project_in(root: &Path, dir: &Path) -> Option<String> {
     })
 }
 
+/// What a scan leaves out besides what .gitignore names (the `exclude` list
+/// of dgf.toml, say): asked with a path and whether it is a folder.
+pub type LeftOut = std::sync::Arc<dyn Fn(&Path, bool) -> bool + Send + Sync>;
+
 /// Scans the C#, TypeScript/JavaScript and Rust files under `paths`
 /// (honoring .gitignore); test code is left out unless `tests` is set.
 /// Paths in the report are relative to `root` where they can be.
 pub fn scan(paths: &[PathBuf], root: &Path, tests: bool, settings: Settings) -> Report {
-    let paths: Vec<PathBuf> = paths
-        .iter()
-        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
-        .collect();
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    let root = root.as_path();
-    let files: Vec<PathBuf> = source_files(&paths)
-        .into_iter()
-        .filter(|p| tests || !is_test_code(p))
-        .collect();
-    scan_files(&files, root, tests, settings)
+    scan_files(&files(paths, tests, None), root, tests, settings)
 }
 
-/// Whether [`scan`] would read any C# under `paths`.
-pub fn has_csharp(paths: &[PathBuf], tests: bool) -> bool {
+/// The files to scan under `paths`, with absolute paths: the one answer for
+/// both engines.
+pub fn files(paths: &[PathBuf], tests: bool, left_out: Option<&LeftOut>) -> Vec<PathBuf> {
     let paths: Vec<PathBuf> = paths
         .iter()
         .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
         .collect();
-    source_files(&paths).iter().any(|p| {
-        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cs")) && (tests || !is_test_code(p))
-    })
+    let mut found = source_files(&paths, left_out);
+    found.retain(|p| tests || !is_test_code(p));
+    found
+}
+
+fn is_csharp(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cs"))
 }
 
 /// Scans exactly `files`; with `tests`, test modules inside them too.
 pub fn scan_files(files: &[PathBuf], root: &Path, tests: bool, settings: Settings) -> Report {
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = root.as_path();
     let parsed: Vec<(tokens::Source, Vec<tokens::Block>)> = files
         .par_iter()
         .enumerate()
@@ -315,19 +317,34 @@ fn statement_lines(blocks: &[tokens::Block]) -> usize {
     by_file.values().map(|l| l.len()).sum()
 }
 
-fn source_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+/// Every file under the folder `root`, honoring .gitignore and `left_out`.
+/// A folder named outright is read even when `left_out` covers it.
+fn walk(root: &Path, left_out: Option<&LeftOut>) -> impl Iterator<Item = PathBuf> {
+    let left_out = left_out.filter(|out| !out(root, true)).cloned();
+    ignore::WalkBuilder::new(root)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            !left_out
+                .as_ref()
+                .is_some_and(|out| out(entry.path(), is_dir))
+        })
+        .build()
+        .flatten()
+        .map(|entry| entry.into_path())
+        .filter(|path| path.is_file())
+}
+
+fn source_files(paths: &[PathBuf], left_out: Option<&LeftOut>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in paths {
         if root.is_file() {
             found.push(root.clone());
             continue;
         }
-        let walker = ignore::WalkBuilder::new(root).require_git(false).build();
         found.extend(
-            walker
-                .flatten()
-                .map(|e| e.into_path())
-                .filter(|p| p.is_file() && dog_food_core::Language::from_path(p).is_some())
+            walk(root, left_out)
+                .filter(|p| dog_food_core::Language::from_path(p).is_some())
                 .filter(|p| !is_generated(p)),
         );
     }
@@ -371,4 +388,39 @@ pub fn is_test_code(path: &Path) -> bool {
                 || part_lower == "e2e"
                 || part.ends_with(".Tests")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder with ignored, excluded and ordinary files.
+    fn repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["src/A.cs", "src/ATests.cs", "out/B.cs", "samples/C.cs"] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "class A { }\n").unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();
+        dir
+    }
+
+    fn names(root: &Path, folder: &str, left_out: Option<&LeftOut>) -> Vec<String> {
+        files(&[root.join(folder)], false, left_out)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ignored_and_left_out_folders_are_not_scanned_unless_named() {
+        let dir = repository();
+        let root = dir.path();
+        assert_eq!(names(root, "", None), ["C.cs", "A.cs"]);
+        let samples = root.join("samples");
+        let left_out: LeftOut = std::sync::Arc::new(move |path, _| path.starts_with(&samples));
+        assert_eq!(names(root, "", Some(&left_out)), ["A.cs"]);
+        assert_eq!(names(root, "samples", Some(&left_out)), ["C.cs"]);
+    }
 }

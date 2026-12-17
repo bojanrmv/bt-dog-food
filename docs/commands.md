@@ -237,7 +237,7 @@ dgf dup --format html -o dup.html         # the review dashboard
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `[PATHS]...` | Files or folders to scan | `.` |
+| `[PATHS]...` | Files or folders to scan, without what `.gitignore` and the `exclude` list of `dgf.toml` name; a path given here is scanned even when `exclude` covers it | `.` |
 | `--min-tokens <N>`, `--min-lines <N>` | The fewest tokens and lines a copy has | 50, 5 |
 | `--tests` | Scan test code too | off |
 | `--top <N>` | Groups to show; 0 = all | 20 |

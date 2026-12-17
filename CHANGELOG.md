@@ -7,6 +7,8 @@ What each version changed for people who use `dgf`. A version is not released wi
 Fixed:
 
 - `dgf mutate` on C#: a mutant in code that uses a static value filled on first use (`if (cached < 0) { cached = ...; }`) is no longer listed as a survivor because an earlier test run in the same process had filled it, and its verdict no longer changes from run to run. Such mutants run in a fresh process before they count as survivors. The static has to be in the same file.
+- `dgf dup` leaves out what the `exclude` list of `dgf.toml` names, as the other commands do. A folder or file given on the command line is scanned even when `exclude` covers it. A `dgf.toml` that cannot be read is now an error here too (exit code 2).
+- `dgf dup`: the C# engine scans the same files as the rest, so it no longer reports code in folders that git ignores. With a `dgf` built from source, update the engine too: `dotnet tool update -g dgf-dup-cs`.
 
 ## 0.1.9
 

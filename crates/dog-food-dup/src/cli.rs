@@ -1,14 +1,14 @@
 //! The command line of `dgf-dup`, and of `dgf duplication`, which takes the
 //! same arguments.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use dog_food_core::progress;
 
 use crate::changes::Changes;
-use crate::{report, risk, scan, semantic, Report, Settings};
+use crate::{report, risk, scan_files, semantic, LeftOut, Report, Settings};
 
 #[derive(Parser)]
 #[command(
@@ -17,6 +17,9 @@ use crate::{report, risk, scan, semantic, Report, Settings};
     about = "Finds code that is the same apart from names and values, and says how to unite it"
 )]
 pub struct Args {
+    /// What the caller leaves out of the scan, besides .gitignore.
+    #[arg(skip)]
+    left_out: Option<LeftOut>,
     /// Files or folders to scan (honoring .gitignore)
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
@@ -95,8 +98,7 @@ enum Engine {
     Required,
 }
 
-/// `has_csharp` is only asked when the answer depends on it: it walks the files.
-fn engine_mode(args: &Args, has_csharp: impl FnOnce() -> bool) -> Engine {
+fn engine_mode(args: &Args, has_csharp: bool) -> Engine {
     if args.no_semantic {
         return Engine::Off;
     }
@@ -105,7 +107,7 @@ fn engine_mode(args: &Args, has_csharp: impl FnOnce() -> bool) -> Engine {
     }
     // --changes scans the merge base too, so the engine would run twice: a
     // PR gate stays fast unless it asks for the engine.
-    if !args.changes && has_csharp() {
+    if !args.changes && has_csharp {
         Engine::WhenAvailable
     } else {
         Engine::Off
@@ -143,6 +145,12 @@ impl Args {
     pub fn set_coverage(&mut self, paths: Vec<PathBuf>) {
         self.coverage = paths;
     }
+
+    /// Leaves out what `left_out` says, as well as what .gitignore names. A
+    /// path given on the command line is scanned all the same.
+    pub fn leave_out(&mut self, left_out: LeftOut) {
+        self.left_out = Some(left_out);
+    }
 }
 
 /// `dgf-dup` itself: parses the command line and runs.
@@ -171,11 +179,12 @@ fn run(args: &Args) -> Result<ExitCode, (u8, String)> {
     let changes = changes(args)?;
     let (paths, root) = scope(args, changes.as_ref());
     // The C# engine runs in its own process, alongside the syntactic scan.
-    let mode = engine_mode(args, || crate::has_csharp(&paths, args.tests));
+    let files = crate::files(&paths, args.tests, args.left_out.as_ref());
+    let mode = engine_mode(args, files.iter().any(|f| crate::is_csharp(f)));
     let mut notes = Vec::new();
-    let engine = tolerate(mode, start_semantic(args, mode, &paths, &root), &mut notes)?.flatten();
+    let engine = tolerate(mode, start_semantic(args, mode, &files, &root), &mut notes)?.flatten();
     progress::step("finding copies");
-    let mut found = scan(&paths, &root, args.tests, settings);
+    let mut found = scan_files(&files, &root, args.tests, settings);
     found.notes = notes;
     progress::done(format!(
         "{} groups in {} files",
@@ -230,13 +239,27 @@ fn at_base(
                 Some(dir.join(p.strip_prefix(&changes.root).ok()?))
             })
             .collect();
-        let engine = start_semantic(args, mode, &base_paths, &dir).map_err(|e| (2, e))?;
-        let mut found = scan(&base_paths, &dir, args.tests, settings);
+        let left_out = args
+            .left_out
+            .as_ref()
+            .map(|out| moved(out, &dir, &changes.root));
+        let files = crate::files(&base_paths, args.tests, left_out.as_ref());
+        let engine = start_semantic(args, mode, &files, &dir).map_err(|e| (2, e))?;
+        let mut found = scan_files(&files, &dir, args.tests, settings);
         add_semantic(&mut found, engine, &dir).map_err(|e| (2, e))?;
         Ok(found.classes.into_iter().map(|c| c.id).collect())
     })();
     let _ = std::fs::remove_dir_all(&dir);
     scanned
+}
+
+/// `left_out` for `copy`, a copy of the files of `root`.
+fn moved(left_out: &LeftOut, copy: &Path, root: &Path) -> LeftOut {
+    let (left_out, copy, root) = (left_out.clone(), copy.to_path_buf(), root.to_path_buf());
+    std::sync::Arc::new(move |path, is_dir| {
+        path.strip_prefix(&copy)
+            .is_ok_and(|inside| left_out(&root.join(inside), is_dir))
+    })
 }
 
 /// Waits for the C# engine, as a step of its own: it usually takes longest.
@@ -261,9 +284,11 @@ fn semantic_step(
         progress::done("skipped");
         return Ok(());
     }
-    found
-        .notes
-        .extend(semantic::restore_note(paths, args.tests));
+    found.notes.extend(semantic::restore_note(
+        paths,
+        args.tests,
+        args.left_out.as_ref(),
+    ));
     progress::done(format!(
         "{} more groups",
         found.classes.len().saturating_sub(before)
@@ -322,11 +347,11 @@ fn assess(found: &mut Report, args: &Args, root: &std::path::Path) -> Result<(),
     Ok(())
 }
 
-/// The C# engine started on the scanned paths, unless `mode` has it off.
+/// The C# engine started on the C# among `files`, unless `mode` has it off.
 fn start_semantic(
     args: &Args,
     mode: Engine,
-    paths: &[PathBuf],
+    files: &[PathBuf],
     root: &std::path::Path,
 ) -> Result<Option<std::process::Child>, String> {
     if mode == Engine::Off {
@@ -338,7 +363,12 @@ fn start_semantic(
         confirm: args.confirm,
         regions: true,
     };
-    semantic::start(engine, paths, root, ask).map(Some)
+    let csharp: Vec<PathBuf> = files
+        .iter()
+        .filter(|f| crate::is_csharp(f))
+        .cloned()
+        .collect();
+    semantic::start(engine, &csharp, root, ask).map(Some)
 }
 
 fn changes(args: &Args) -> Result<Option<Changes>, (u8, String)> {
@@ -392,7 +422,7 @@ mod tests {
 
     fn mode(command: &[&str], has_csharp: bool) -> Engine {
         let line = std::iter::once("dgf-dup").chain(command.iter().copied());
-        engine_mode(&Args::parse_from(line), || has_csharp)
+        engine_mode(&Args::parse_from(line), has_csharp)
     }
 
     #[test]

@@ -525,3 +525,46 @@ fn a_csharp_copy_gets_its_parameters_and_results_from_the_compiler() {
         "{text}"
     );
 }
+
+/// The engine scans the files the syntactic scan found: nothing git ignores.
+/// One file's name is not ASCII: names reach the engine in UTF-8.
+#[test]
+fn the_csharp_engine_scans_the_same_files_as_the_rest() {
+    if !has_dotnet10() {
+        eprintln!("skipped: needs a .NET 10 SDK");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, class: &str, body: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let method = format!("public static int Total(System.Collections.Generic.List<int> xs, int limit)\n    {{\n{body}\n    }}");
+        std::fs::write(
+            path,
+            format!("public static class {class}\n{{\n    {method}\n}}\n"),
+        )
+        .unwrap();
+    };
+    let looped = "        var total = 0;\n        foreach (var x in xs)\n        {\n            if (x > limit)\n            {\n                total += x * 2;\n            }\n        }\n        return total;";
+    let branches = "        var total = 0;\n        foreach (var x in xs)\n        {\n            if (!(x <= limit))\n            {\n                total = total + x * 2;\n            }\n        }\n        return total;";
+    write("src/Größe.cs", "First", looped);
+    write("src/Second.cs", "Second", branches);
+    write("out/Third.cs", "Third", looped);
+    std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_dgf-dup"))
+        .args(["--format", "json", "--min-tokens", "10", "--min-lines", "3"])
+        .arg("--semantic-engine")
+        .arg(engine())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&output.stderr)));
+    let text = report.to_string();
+    assert!(!text.contains("Third"), "{text}");
+    let classes = report["classes"].as_array().unwrap();
+    assert!(
+        classes.iter().any(|c| c["evidence"] == "normalized"),
+        "{text}"
+    );
+}

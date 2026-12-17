@@ -4,6 +4,7 @@
 //! writes dgf-dup's JSON; its classes (type 4, evidence `normalized`) join
 //! the syntactic ones in one report.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -132,13 +133,15 @@ pub fn classes(
 }
 
 /// Starts the engine on `paths`, so it runs while the syntactic scan does.
+/// They go to it as the first line on its stdin: a repository's files do not
+/// fit on a command line.
 pub fn start(
     mut engine: Command,
     paths: &[PathBuf],
     root: &Path,
     ask: Ask,
 ) -> Result<Child, String> {
-    engine.args(paths).arg("--root").arg(root);
+    engine.arg("--paths-stdin").arg("--root").arg(root);
     if ask.tests {
         engine.arg("--tests");
     }
@@ -146,11 +149,10 @@ pub fn start(
         engine.arg("--confirm");
     }
     if ask.regions {
-        engine.arg("--regions").stdin(Stdio::piped());
-    } else {
-        engine.stdin(Stdio::null());
+        engine.arg("--regions");
     }
-    engine
+    let mut child = engine
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -159,7 +161,25 @@ pub fn start(
                 "could not start the C# engine {:?} ({err}); install it (see docs/duplication/csharp.md) or point --semantic-engine at it",
                 engine.get_program()
             )
-        })
+        })?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        // An engine that does not read it ends, and says why on stderr.
+        let _ = writeln!(stdin, "{}", path_list(paths));
+    }
+    if !ask.regions {
+        drop(child.stdin.take());
+    }
+    Ok(child)
+}
+
+/// The paths as one line of JSON, absolute: the engine may run elsewhere.
+fn path_list(paths: &[PathBuf]) -> String {
+    let full: Vec<String> = paths
+        .iter()
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    serde_json::json!(full).to_string()
 }
 
 /// The report's note when the engine ran by default and could not: what is
@@ -174,12 +194,14 @@ pub fn skipped_note(err: &str) -> String {
 /// The report's note when C# projects under `paths` have no
 /// `obj/project.assets.json`: the engine then compiles them without their
 /// packages, and leaves out the methods that do not bind.
-pub fn restore_note(paths: &[PathBuf], tests: bool) -> Option<String> {
+pub fn restore_note(
+    paths: &[PathBuf],
+    tests: bool,
+    left_out: Option<&crate::LeftOut>,
+) -> Option<String> {
     let projects: Vec<PathBuf> = paths
         .iter()
-        .flat_map(|path| ignore::WalkBuilder::new(path).require_git(false).build())
-        .flatten()
-        .map(|entry| entry.into_path())
+        .flat_map(|path| crate::walk(path, left_out))
         .filter(|p| p.extension().is_some_and(|e| e == "csproj"))
         .filter(|p| tests || !crate::is_test_code(p))
         .collect();
@@ -233,7 +255,6 @@ pub fn finish_with(mut engine: Child, report: &mut Report) -> Result<Vec<CloneCl
     // Written from its own thread: the engine may be writing its report meanwhile.
     let writer = engine.stdin.take().map(|mut stdin| {
         std::thread::spawn(move || {
-            use std::io::Write as _;
             let _ = stdin.write_all(text.as_bytes());
         })
     });
@@ -253,10 +274,12 @@ fn wait(engine: Child) -> Result<std::process::Output, String> {
         .wait_with_output()
         .map_err(|err| format!("the C# engine: {err}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "the C# engine failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        let said = String::from_utf8_lossy(&output.stderr);
+        // An engine from before that option takes it for a folder.
+        if said.contains("--paths-stdin") {
+            return Err("the C# engine is older than this dgf: update it with `dotnet tool update -g dgf-dup-cs`".into());
+        }
+        return Err(format!("the C# engine failed: {}", said.trim()));
     }
     Ok(output)
 }
@@ -459,17 +482,17 @@ mod tests {
         };
         project("Shop", true);
         let paths = [dir.path().to_path_buf()];
-        assert_eq!(restore_note(&paths, false), None);
+        assert_eq!(restore_note(&paths, false, None), None);
 
         project("Orders", false);
-        let note = restore_note(&paths, false).unwrap();
+        let note = restore_note(&paths, false, None).unwrap();
         assert!(note.starts_with("1 of 2 C# projects"), "{note}");
         assert!(note.contains("(Orders)"), "{note}");
 
         for name in ["A", "B", "C"] {
             project(name, false);
         }
-        let note = restore_note(&paths, false).unwrap();
+        let note = restore_note(&paths, false, None).unwrap();
         assert!(note.starts_with("4 of 5 C# projects"), "{note}");
         assert!(note.contains("1 more"), "{note}");
     }
