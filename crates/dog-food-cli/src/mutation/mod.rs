@@ -597,6 +597,13 @@ pub trait Engine: Sync {
     fn confirms_survivors(&self) -> bool {
         false
     }
+    /// Whether `mutant` is in code whose effect depends on state the test
+    /// process keeps between runs (a static value filled on first use): in a
+    /// warm process an earlier run can hide it, so only a fresh one can say
+    /// that it survives.
+    fn keeps_state(&self, _mutant: usize) -> bool {
+        false
+    }
     /// Why the run tagged `tag` ended without reporting its tests, from its
     /// output.
     fn crash_reason(&self, _tag: &str) -> Option<String> {
@@ -1595,7 +1602,11 @@ fn test_mutants(
     }
     record_reach(&reached, reach, result);
     let mut killers = HashMap::new();
-    let Packed { solo, fresh, tried } = if options.no_mix {
+    let Packed {
+        solo,
+        mut fresh,
+        tried,
+    } = if options.no_mix {
         Packed {
             solo: reached.clone(),
             fresh: BTreeSet::new(),
@@ -1604,6 +1615,7 @@ fn test_mutants(
     } else {
         packed(engine, &reached, reach, options, result, &mut killers)?
     };
+    fresh.extend(solo.iter().filter(|id| engine.keeps_state(**id)));
     let runner = Runner::new(engine, reach, options)?;
     // Solo runs in warm processes first; what they cannot be trusted on
     // (a kill the check pinned on the process, a mutant that never took
@@ -1775,7 +1787,7 @@ fn packed(
 }
 
 /// Mutants with no untried test left, all of whose tried tests passed: survivors,
-/// or for a runner that wants it, run alone first.
+/// or, for a runner or a mutant that needs it, run alone first.
 fn settle_survivors(
     engine: &dyn Engine,
     done: Vec<usize>,
@@ -1783,7 +1795,7 @@ fn settle_survivors(
     result: &mut RunResult,
 ) {
     for id in done {
-        if engine.confirms_survivors() {
+        if engine.confirms_survivors() || engine.keeps_state(id) {
             solo.insert(id);
         } else {
             result.outcomes.insert(id, Outcome::Survived);
@@ -2592,6 +2604,7 @@ mod tests {
                 Ok((TestRun::Failed, results))
             }),
             calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
         };
         let reach = timed_reach(&[(1, &["A"]), (2, &["A"])]);
         let mut result = RunResult::default();
@@ -2626,6 +2639,8 @@ mod tests {
         pack: PackScript,
         solo: SoloScript,
         calls: std::sync::Mutex<Vec<String>>,
+        /// The mutants in code that keeps state between runs.
+        stateful: Vec<usize>,
     }
 
     impl Fake {
@@ -2666,6 +2681,9 @@ mod tests {
             ));
             (self.solo)(mutant)
         }
+        fn keeps_state(&self, mutant: usize) -> bool {
+            self.stateful.contains(&mutant)
+        }
         fn test_projects(&self) -> Vec<String> {
             Vec::new()
         }
@@ -2696,6 +2714,7 @@ mod tests {
             }),
             solo: Box::new(|_| Ok((TestRun::Passed, passed(&["A", "B", "C"])))),
             calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
         };
         let reach = timed_reach(&[(4, &["A", "B", "C"])]);
         let options = options(std::path::Path::new("."));
@@ -2717,6 +2736,31 @@ mod tests {
     }
 
     #[test]
+    fn a_survivor_in_code_that_keeps_state_is_confirmed_in_a_fresh_process() {
+        let fake = Fake {
+            pack: Box::new(|pack| {
+                let tests: Vec<&str> = pack.plan.iter().map(|(t, _)| t.as_str()).collect();
+                Ok(Some(passed(&tests)))
+            }),
+            solo: Box::new(|_| {
+                let failed = HashMap::from([("A".to_string(), false)]);
+                Ok((TestRun::Failed, TestResults::of(failed)))
+            }),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: vec![1],
+        };
+        // Both pass every test in warm processes; only 1 can hide there.
+        let reach = timed_reach(&[(1, &["A"]), (2, &["B"])]);
+        let mut result = RunResult::default();
+        let options = options(std::path::Path::new("."));
+        let killers = test_mutants(&fake, &[1, 2], &reach, &options, &mut result).unwrap();
+        assert_eq!(result.outcomes[&1], Outcome::Killed);
+        assert_eq!(killers[&1], ["A"]);
+        assert_eq!(result.outcomes[&2], Outcome::Survived);
+        assert_eq!(fake.calls(), ["p0 A,B", "s1-fresh mutant 1 fresh"]);
+    }
+
+    #[test]
     fn a_mutant_survives_only_once_every_test_that_reaches_it_passed() {
         let fake = Fake {
             pack: Box::new(|pack| {
@@ -2729,6 +2773,7 @@ mod tests {
             }),
             solo: Box::new(|_| Ok((TestRun::Passed, TestResults::default()))),
             calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
         };
         // 1 passes A then B: a survivor. 2 passes A, then B kills it.
         let reach = timed_reach(&[(1, &["A", "B"]), (2, &["A", "B"])]);
@@ -2773,6 +2818,7 @@ mod tests {
                 _ => Ok((TestRun::Passed, passed(&["A"]))),
             }),
             calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
         };
         let reach = timed_reach(&[(1, &["A"]), (2, &["A"])]);
         let mut result = RunResult::default();

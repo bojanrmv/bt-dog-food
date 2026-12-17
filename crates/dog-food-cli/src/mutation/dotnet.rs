@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use dog_food_core::mutate::members_with_changing_statics;
+
 use super::exec::{self, fresh_folder, write_plan, Located};
 use super::projects::TestProject;
 use super::sandbox::FileMutants;
@@ -70,6 +72,8 @@ pub struct Dotnet {
     warmup: Mutex<HashMap<String, Duration>>,
     /// Mutant → the assembly (project file name) it is compiled into.
     owners: HashMap<usize, String>,
+    /// The mutants in members that use a static which changes while tests run.
+    stateful: HashSet<usize>,
     /// Test runs at once (`--jobs`): the baseline splits across that many workers.
     jobs: usize,
     /// Each test's time in the last run's baseline.
@@ -151,6 +155,7 @@ impl Dotnet {
             retired: Mutex::new(HashMap::new()),
             warmup: Mutex::new(HashMap::new()),
             owners: owners(sandbox, files),
+            stateful: files.par_iter().flat_map_iter(stateful).collect(),
             jobs: jobs.max(1),
             last_times: Mutex::new(HashMap::new()),
             notes: Mutex::new(Vec::new()),
@@ -1114,6 +1119,10 @@ impl Engine for Dotnet {
             .collect()
     }
 
+    fn keeps_state(&self, mutant: usize) -> bool {
+        self.stateful.contains(&mutant)
+    }
+
     fn crash_reason(&self, tag: &str) -> Option<String> {
         exec::crash_reason(&exec::runs_folder(&self.sandbox).join(tag))
     }
@@ -1335,6 +1344,17 @@ fn owners(sandbox: &Path, files: &[FileMutants]) -> HashMap<usize, String> {
         }
     }
     owners
+}
+
+/// The mutants of `file` in members that use a static which changes while
+/// tests run. A file that cannot be read for them has none.
+fn stateful(file: &FileMutants) -> Vec<usize> {
+    let members = members_with_changing_statics(&file.source).unwrap_or_default();
+    file.mutants
+        .iter()
+        .filter(|m| members.iter().any(|range| range.contains(&m.start_byte)))
+        .map(|m| m.id)
+        .collect()
 }
 
 /// Whether the worker can match `filter` itself: none, or conditions on
