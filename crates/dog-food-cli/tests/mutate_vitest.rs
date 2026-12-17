@@ -1,0 +1,81 @@
+//! End to end: `dgf mutate --run` on the small Vitest package in
+//! `tests/e2e/vitest`, with the real Vitest and TypeScript its lock file
+//! names. Needs git, node and npm; skipped without them, or with
+//! DGF_SKIP_E2E=1. In CI missing tools fail the test, so it cannot stop
+//! running unnoticed.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use common::{mutant, outcome, repository_of, run};
+
+const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e/vitest");
+const NPM: &str = if cfg!(windows) { "npm.cmd" } else { "npm" };
+
+fn has_tools() -> bool {
+    if std::env::var_os("DGF_SKIP_E2E").is_some() {
+        return false;
+    }
+    let missing: Vec<&str> = ["git", "node", NPM]
+        .into_iter()
+        .filter(|tool| Command::new(tool).arg("--version").output().is_err())
+        .collect();
+    assert!(
+        missing.is_empty() || std::env::var_os("CI").is_none(),
+        "not found in CI: {missing:?}"
+    );
+    missing.is_empty()
+}
+
+/// Installs exactly what the lock file names.
+fn install(package: &Path) {
+    let output = Command::new(NPM)
+        .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+        .arg("--prefer-offline")
+        .current_dir(package)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "npm ci failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn mutation_runs_on_a_vitest_package() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-sample");
+    install(root);
+    let (code, report) = run(root, &["--no-cache"]);
+    assert_eq!(code, 0, "{report}");
+
+    assert_eq!(outcome(&report, "add", 6, "+ -> -"), "killed", "{report}");
+    assert_eq!(outcome(&report, "isAdult", 11, ">= -> <"), "killed");
+    // No test tries exactly 18.
+    assert_eq!(outcome(&report, "isAdult", 11, ">= -> >"), "survived");
+    assert_eq!(outcome(&report, "half", 16, "/ -> *"), "no-coverage");
+    // Vitest would run it and its test would fail: only the compiler tells.
+    let page = mutant(&report, "firstPage", 21, "{ start: 0 } -> {}");
+    assert_eq!(page["outcome"], "compile-error", "{page}");
+
+    // Reached while the module loads, outside any test: a run of its own
+    // has the mutant on from the start, and the test that reads the value
+    // kills it. Nothing reads the second value.
+    assert_eq!(outcome(&report, "build", 3, "* -> /"), "killed", "{report}");
+    assert_eq!(
+        outcome(&report, "build", 4, "- -> +"),
+        "survived",
+        "{report}"
+    );
+
+    // The test of lib/greeting.ts imports no mutated file.
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("2 of 3 test files"), "{report}");
+}

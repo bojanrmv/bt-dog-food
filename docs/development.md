@@ -3,8 +3,8 @@
 ## Build and test
 
 ```powershell
-cargo test                       # unit, fixture and doc tests, plus end-to-end runs on small .NET projects
-                                 # (needs a .NET 10 SDK; DGF_SKIP_E2E=1 skips them)
+cargo test                       # unit, fixture and doc tests, plus end-to-end runs on small .NET and Vitest projects
+                                 # (need a .NET 10 SDK, and Node with npm; DGF_SKIP_E2E=1 skips them)
 cargo clippy --all-targets       # lints (CI uses -D warnings)
 cargo fmt
 cargo run -p dog-food-cli -- analyze
