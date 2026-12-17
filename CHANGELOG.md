@@ -12,6 +12,7 @@ Fixed:
 - `dgf mutate` on TypeScript: a mutant in a condition that narrows a type (`read && read !== 'failed' ? read : null`) no longer changes the type its function returns, so it is tested instead of stopping the Angular build or costing a search by builds. On a file where that search took 28 builds, the build now passes the first time.
 - `dgf mutate` with Vitest and `ng test`: a test run's time limit counts every test of the test files it runs, not only the tests it is for. In a large test file almost half of the runs hit the limit and ran again.
 - `dgf dup --changes`: when changed files are test code, which is not scanned without `--tests`, the scope line says so and how many. A branch that only changed tests no longer reads as having no copies.
+- `dgf mutate` on TypeScript: a run that was cut off, by its time limit or by `--max-minutes`, no longer turns a killed mutant into a survivor. This could happen to a mutant reached while modules load (a module-level constant), whose verdict then depended on the load of the machine. When the budget ends in the middle of its runs, the mutant is listed as not tested.
 
 ## 0.1.8
 

@@ -59,6 +59,8 @@ pub struct NodeTests {
     /// the baseline; the others are spares for a large run.
     warm: HashMap<String, Vec<Mutex<Slot>>>,
     jobs: usize,
+    /// When the whole run has to stop.
+    budget: Budget,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
 }
@@ -135,6 +137,7 @@ impl NodeTests {
         sandbox: &Path,
         files: &[FileMutants],
         jobs: usize,
+        budget: Budget,
     ) -> Result<NodeTests, String> {
         let first = files.first().ok_or("no TypeScript or JavaScript mutants")?;
         let start = sandbox.join(&first.relative);
@@ -161,6 +164,7 @@ impl NodeTests {
             angular,
             warm,
             jobs,
+            budget,
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -460,6 +464,9 @@ impl NodeTests {
         for (n, (project, files)) in self.runs(files).into_iter().enumerate() {
             let report = folder.join(format!("report-{n}.json"));
             let log = folder.join(exec::log_name(n));
+            // A run that is stopped before it writes its report must not be
+            // read as the run that used this folder before it.
+            let _ = std::fs::remove_file(&report);
             let left = limit.saturating_sub(started.elapsed());
             let warm = self.warm_run(
                 project,
@@ -768,65 +775,94 @@ impl NodeTests {
         files.into_iter().collect()
     }
 
-    /// What a mutant reached while modules load comes to. Every test of a file
-    /// runs with it, so a failure there is not its doing by itself: nobody having
-    /// noticed, every test runs (`widen`), and a kill among all of them has to
-    /// hold in the files that failed, which can fail by their order in one
-    /// process. Then a test that fails with no mutant too (it depends on the
-    /// clock, say) killed nothing.
-    #[allow(clippy::too_many_arguments)]
-    fn settle_outside(
-        &self,
-        widen: bool,
-        env: &[(&str, String)],
-        limit: Duration,
-        folder: &Path,
-        reach: &Reach,
-        status: TestRun,
-        report: Report,
-    ) -> Result<(TestRun, Report), String> {
-        let (mut status, mut report) = (status, report);
-        if widen {
-            (status, report) = self.run(&[], env, limit, folder)?;
-            let failed = self.files_that_failed(&report, reach);
-            if !failed.is_empty() {
-                (status, report) = self.run(&failed, env, limit, folder)?;
-            }
-        }
-        let failed = self.files_that_failed(&report, reach);
-        if failed.is_empty() {
-            return Ok((status, report));
-        }
-        let (_, clean) = self.run(&failed, &[], limit, folder)?;
-        Ok(without_what_fails_anyway(status, report, &clean))
-    }
-
-    /// The test files with a test that passes without mutants and failed here.
-    fn files_that_failed(&self, report: &Report, reach: &Reach) -> Vec<String> {
-        let failed: BTreeSet<String> = report
-            .outcome
-            .iter()
-            .filter(|(test, passed)| !**passed && !reach.failing.contains(*test))
-            .map(|(test, _)| test.clone())
-            .collect();
-        let homes = Reach {
-            home: report.home.clone(),
-            ..Reach::default()
-        };
-        self.files_for(&failed, &homes)
-    }
-
     /// Test files (relative to the package) holding `tests`.
     fn files_for(&self, tests: &BTreeSet<String>, reach: &Reach) -> Vec<String> {
-        let files: BTreeSet<String> = tests
-            .iter()
-            .filter_map(|t| reach.home.get(t).cloned())
-            .collect();
-        files
-            .into_iter()
-            .map(|f| pattern(&f, self.runner))
-            .collect()
+        files_holding(tests, &reach.home, self.runner)
     }
+}
+
+/// Test files holding `tests`, by the `home` of each, as `runner` takes them.
+fn files_holding(
+    tests: &BTreeSet<String>,
+    home: &HashMap<String, String>,
+    runner: Runner,
+) -> Vec<String> {
+    let files: BTreeSet<&String> = tests.iter().filter_map(|t| home.get(t)).collect();
+    files.into_iter().map(|f| pattern(f, runner)).collect()
+}
+
+/// The tests that pass without mutants and failed here.
+fn newly_failing(report: &Report, reach: &Reach) -> BTreeSet<String> {
+    &failing_tests(&report.outcome) - &reach.failing
+}
+
+/// What a mutant reached while modules load comes to, after its `first` run.
+/// Every test of a file runs with it, so a failure there is not its doing by
+/// itself: nobody having noticed, every test runs (`widen`), and a kill among
+/// all of them has to hold in the files that failed, which can fail by their
+/// order in one process. Then a test that fails with no mutant too (it depends
+/// on the clock, say) killed nothing.
+///
+/// `run` runs test files (every one when there are none), with the mutant on
+/// or without any. A run that was cut off decides nothing: the whole then
+/// counts as cut off.
+fn settle_outside(
+    widen: bool,
+    reach: &Reach,
+    runner: Runner,
+    first: (TestRun, Report),
+    mut run: impl FnMut(&[String], bool) -> Result<(TestRun, Report), String>,
+) -> Result<(TestRun, Report), String> {
+    let (status, report) = match first.0 {
+        TestRun::TimedOut => return Ok(first),
+        _ if widen => with_every_test(reach, runner, &mut run)?,
+        _ => first,
+    };
+    let failed = newly_failing(&report, reach);
+    if status == TestRun::TimedOut || failed.is_empty() {
+        return Ok((status, report));
+    }
+    let files = files_holding(&failed, &report.home, runner);
+    Ok(match fail_anyway(&failed, &files, &mut run)? {
+        Some(anyway) => without_what_fails_anyway(status, report, &anyway),
+        None => (TestRun::TimedOut, report),
+    })
+}
+
+/// Every test with the mutant on, then the files that failed on their own.
+fn with_every_test(
+    reach: &Reach,
+    runner: Runner,
+    run: &mut impl FnMut(&[String], bool) -> Result<(TestRun, Report), String>,
+) -> Result<(TestRun, Report), String> {
+    let (status, report) = run(&[], true)?;
+    let failed = newly_failing(&report, reach);
+    if status == TestRun::TimedOut || failed.is_empty() {
+        return Ok((status, report));
+    }
+    run(&files_holding(&failed, &report.home, runner), true)
+}
+
+/// Which of the `failed` tests fail with no mutant too; `None` when a run was
+/// cut off, which tells nothing. On a busy machine a test can fail once
+/// without any mutant: what would dismiss every failure has to happen twice.
+fn fail_anyway(
+    failed: &BTreeSet<String>,
+    files: &[String],
+    run: &mut impl FnMut(&[String], bool) -> Result<(TestRun, Report), String>,
+) -> Result<Option<BTreeSet<String>>, String> {
+    let mut anyway = failed.clone();
+    for _ in 0..2 {
+        let (status, clean) = run(files, false)?;
+        if status == TestRun::TimedOut {
+            return Ok(None);
+        }
+        anyway = &anyway & &failing_tests(&clean.outcome);
+        if anyway != *failed {
+            break;
+        }
+    }
+    Ok(Some(anyway))
 }
 
 /// The Angular projects holding `files`, each once.
@@ -910,17 +946,15 @@ fn nothing_ran(report: &Report, folder: &Path) -> Result<(), String> {
     }
 }
 
-/// `report` with the tests that also fail in `clean`, a run with no mutant,
-/// counted as passed: they say nothing about the mutant.
+/// `report` with the tests that fail `anyway`, with no mutant, counted as
+/// passed: they say nothing about the mutant.
 fn without_what_fails_anyway(
     status: TestRun,
     mut report: Report,
-    clean: &Report,
+    anyway: &BTreeSet<String>,
 ) -> (TestRun, Report) {
-    for (test, passed) in &clean.outcome {
-        if !passed {
-            report.outcome.insert(test.clone(), true);
-        }
+    for test in anyway {
+        report.outcome.insert(test.clone(), true);
     }
     let failed = report.outcome.values().any(|passed| !passed);
     let status = if status == TestRun::Failed && !failed {
@@ -1145,8 +1179,16 @@ impl Engine for NodeTests {
         let (mut status, mut report) = self.run(&files, &env, limit, &folder)?;
         if reach.outside.contains(&mutant) {
             let widen = needs_every_test(mutant, &files, &report, reach);
-            (status, report) =
-                self.settle_outside(widen, &env, limit, &folder, reach, status, report)?;
+            (status, report) = settle_outside(
+                widen,
+                reach,
+                self.runner,
+                (status, report),
+                |files, mutated| {
+                    let env = if mutated { &env[..] } else { &[] };
+                    self.run(files, env, self.budget.limit(limit), &folder)
+                },
+            )?;
         }
         // The runner runs every test of the files, so a failed run with a
         // reaching test missing lost its worker.
@@ -1547,32 +1589,141 @@ impl Report {
 mod tests {
     use super::*;
 
+    /// A report of tests that all live in `a.test.ts`.
+    fn report_of(rows: &[(&str, bool)]) -> Report {
+        Report {
+            outcome: rows.iter().map(|(t, p)| (t.to_string(), *p)).collect(),
+            home: rows
+                .iter()
+                .map(|(t, _)| (t.to_string(), "a.test.ts".to_string()))
+                .collect(),
+            ..Report::default()
+        }
+    }
+
+    /// Settles a first run that ended as `first`; the runs without the mutant
+    /// end as `clean`, in order. Gives the result and how many of those ran.
+    fn settled(
+        first: (TestRun, &[(&str, bool)]),
+        clean: &[(TestRun, &[(&str, bool)])],
+    ) -> (TestRun, Report, usize) {
+        let mut runs = 0;
+        let (status, report) = settle_outside(
+            false,
+            &Reach::default(),
+            Runner::Vitest,
+            (first.0, report_of(first.1)),
+            |files, mutated| {
+                assert!(!mutated);
+                assert_eq!(files, ["a.test.ts"]);
+                let (status, rows) = clean[runs];
+                runs += 1;
+                Ok((status, report_of(rows)))
+            },
+        )
+        .unwrap();
+        (status, report, runs)
+    }
+
     #[test]
     fn a_test_that_also_fails_with_no_mutant_killed_nothing() {
-        let report = |rows: &[(&str, bool)]| Report {
-            outcome: rows.iter().map(|(t, p)| (t.to_string(), *p)).collect(),
-            ..Report::default()
-        };
-        let (status, kept) = without_what_fails_anyway(
-            TestRun::Failed,
-            report(&[("clock", false), ("fine", true)]),
-            &report(&[("clock", false), ("fine", true)]),
+        let clock_fails = (TestRun::Failed, &[("clock", false), ("real", true)][..]);
+        let (status, kept, runs) = settled(
+            (TestRun::Failed, &[("clock", false), ("real", true)]),
+            &[clock_fails, clock_fails],
         );
         assert_eq!(
-            status,
-            TestRun::Passed,
+            (status, runs),
+            (TestRun::Passed, 2),
             "the only failure is not the mutant's"
         );
         assert!(kept.outcome["clock"]);
-        let (status, kept) = without_what_fails_anyway(
-            TestRun::Failed,
-            report(&[("clock", false), ("real", false)]),
-            &report(&[("clock", false), ("real", true)]),
+        let (status, kept, runs) = settled(
+            (TestRun::Failed, &[("clock", false), ("real", false)]),
+            &[clock_fails],
         );
-        assert_eq!(status, TestRun::Failed, "this one is");
+        assert_eq!((status, runs), (TestRun::Failed, 1), "this one is");
         assert!(!kept.outcome["real"]);
-        let (status, _) = without_what_fails_anyway(TestRun::TimedOut, report(&[]), &report(&[]));
+        let (status, _, runs) = settled((TestRun::TimedOut, &[]), &[]);
+        assert_eq!((status, runs), (TestRun::TimedOut, 0));
+    }
+
+    #[test]
+    fn one_failure_without_the_mutant_does_not_dismiss_a_kill() {
+        let (status, kept, _) = settled(
+            (TestRun::Failed, &[("real", false)]),
+            &[
+                (TestRun::Failed, &[("real", false)]),
+                (TestRun::Passed, &[("real", true)]),
+            ],
+        );
+        assert_eq!(status, TestRun::Failed);
+        assert!(!kept.outcome["real"]);
+    }
+
+    #[test]
+    fn a_run_without_the_mutant_that_was_cut_off_decides_nothing() {
+        let cut: (TestRun, &[(&str, bool)]) = (TestRun::TimedOut, &[("real", false)]);
+        let (status, _, _) = settled((TestRun::Failed, &[("real", false)]), &[cut]);
         assert_eq!(status, TestRun::TimedOut);
+        let (status, _, _) = settled(
+            (TestRun::Failed, &[("real", false)]),
+            &[(TestRun::Failed, &[("real", false)]), cut],
+        );
+        assert_eq!(status, TestRun::TimedOut);
+    }
+
+    #[test]
+    fn every_test_is_not_run_after_a_run_that_was_cut_off() {
+        let first = (TestRun::TimedOut, report_of(&[("real", true)]));
+        let (status, _) = settle_outside(
+            true,
+            &Reach::default(),
+            Runner::Vitest,
+            first,
+            |_, _| -> Result<(TestRun, Report), String> { panic!("nothing more to run") },
+        )
+        .unwrap();
+        assert_eq!(status, TestRun::TimedOut);
+    }
+
+    #[test]
+    fn a_run_that_was_cut_off_is_not_read_as_the_one_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for the runner: with a mutant it reports a failure, without one it hangs.
+        let script = dir.path().join("jest.js");
+        std::fs::write(
+            &script,
+            r#"
+if (!process.env.DGF_MUTANT) { setInterval(() => {}, 1000); return; }
+const out = process.argv.find((a) => a.startsWith('--outputFile=')).slice('--outputFile='.length);
+const tests = [{ ancestorTitles: [], title: 'real', status: 'failed' }];
+require('fs').writeFileSync(out, JSON.stringify({ testResults: [{ name: 'a.test.js', assertionResults: tests }] }));
+process.exit(1);
+"#,
+        )
+        .unwrap();
+        let tests = NodeTests {
+            warm: HashMap::new(),
+            jobs: 1,
+            budget: Budget::default(),
+            built: Mutex::default(),
+            package: dir.path().to_path_buf(),
+            runner: Runner::Jest,
+            script,
+            angular: Vec::new(),
+            sandbox: dir.path().to_path_buf(),
+            mutated: HashSet::new(),
+        };
+        let env = [("DGF_MUTANT", "1".to_string())];
+        let minute = Duration::from_secs(60);
+        let (status, report) = tests.run_once(&[], &env, minute, dir.path()).unwrap();
+        assert_eq!(status, TestRun::Failed);
+        assert!(!report.outcome["real"]);
+        let second = Duration::from_secs(1);
+        let (status, report) = tests.run_once(&[], &[], second, dir.path()).unwrap();
+        assert_eq!(status, TestRun::TimedOut);
+        assert!(report.outcome.is_empty());
     }
 
     #[test]
@@ -1825,6 +1976,7 @@ mod tests {
         let tests = NodeTests {
             warm: HashMap::new(),
             jobs: 1,
+            budget: Budget::default(),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -1852,6 +2004,7 @@ mod tests {
         let tests = NodeTests {
             warm: HashMap::new(),
             jobs: 1,
+            budget: Budget::default(),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2001,6 +2154,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
         let tests = NodeTests {
             warm: HashMap::new(),
             jobs: 1,
+            budget: Budget::default(),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,

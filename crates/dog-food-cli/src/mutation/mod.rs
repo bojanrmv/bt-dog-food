@@ -1096,6 +1096,7 @@ fn prepare(
             &sandbox.dir,
             &files,
             options.jobs,
+            options.budget,
         )?),
     };
     Ok(Prepared {
