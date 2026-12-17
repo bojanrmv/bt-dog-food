@@ -448,6 +448,87 @@ mod tests {
         assert_eq!(parsed["DGF_PIDS"], "p.txt");
     }
 
+    /// The reporter with a stand-in for Vitest, whose modules import what
+    /// `MODULES` says; it prints the test files the first run takes.
+    const CHOOSES: &str = r#"
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import Server from './dgf-vitest-server.mjs';
+const root = process.cwd().split('\\').join('/');
+mkdirSync(join(root, 'src'), { recursive: true });
+const modules = {
+  'on.ts': {}, 'index.ts': { deps: ['/src/on.ts'] }, 'setup.ts': {}, 'uses.ts': { deps: ['/src/on.ts'] },
+  'loop.ts': { deps: ['/src/loop.ts', '/src/barrel.test.ts'] },
+  'direct.test.ts': { deps: ['vitest', '/src/on.ts'] },
+  'barrel.test.ts': { deps: [`/@fs/${root.startsWith('/') ? root.slice(1) : root}/src/index.ts?v=1`, '/src/loop.ts'] },
+  'dynamic.test.ts': { dynamicDeps: ['/src/on.ts'], code: '__vite_ssr_dynamic_import__("/src/on.ts")' },
+  'computed.test.ts': { code: '__vite_ssr_dynamic_import__("./" + name)' },
+  'actual.test.ts': { code: 'vi.importActual("./on")' },
+  'package.test.ts': { deps: ['/node_modules/on.ts'], code: 'vi.importActual("other")' },
+  'broken.test.ts': undefined,
+  'other.test.ts': { deps: ['/src/setup.ts'] },
+};
+for (const name of Object.keys(modules)) writeFileSync(join(root, 'src', name), '');
+const path = (name) => `${root}/src/${name}`;
+async function first(mutated, setup, specifications = { filterTestsBySource: (specs) => specs }) {
+  const project = {
+    config: { root, setupFiles: setup, globalSetup: [] },
+    vite: {
+      transformRequest: async (file) => ({ code: '', ...(modules[file.split('/').at(-1)] ?? null.broken) }),
+      pluginContainer: { resolveId: async (name) => (name === './on' ? { id: path('on.ts') } : null) },
+    },
+  };
+  const specs = Object.keys(modules).filter((n) => n.includes('.test.')).map((n) => ({ project, moduleId: path(n) }));
+  process.env.DGF_MUTATED = JSON.stringify(mutated.map(path));
+  const server = new Server();
+  await server.onInit({ config: {}, specifications, globTestSpecifications: async () => specs, runTestSpecifications() {} });
+  const chosen = (await specifications.filterTestsBySource?.(specs)) ?? specs;
+  const names = chosen.map((s) => s.moduleId.split('/').at(-1).replace('.test.ts', ''));
+  console.log('chosen', server.narrowed ? server.narrowed.join('/') : 'all', names.length < specs.length ? names.join(' ') : '');
+}
+await first(['on.ts'], []);
+await first(['on.ts'], [path('setup.ts')]);
+await first(['on.ts'], [path('uses.ts')]);
+await first(['on.ts'], [], {});
+await first([], []);
+delete modules['broken.test.ts'];
+delete modules['computed.test.ts'];
+await first(['nobody.ts'], []);
+"#;
+
+    #[test]
+    fn the_first_run_takes_the_test_files_that_may_import_a_mutated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        server_file(dir.path()).unwrap();
+        std::fs::write(dir.path().join("chooses.mjs"), CHOOSES).unwrap();
+        let Ok(output) = Command::new("node")
+            .arg("chooses.mjs")
+            .current_dir(crate::discover::real(dir.path()).unwrap())
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let chosen: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("chosen "))
+            .map(str::trim)
+            .collect();
+        let some = "6/8 direct barrel dynamic computed actual broken";
+        assert_eq!(
+            chosen,
+            [
+                some, some,  // a setup file that imports nothing of it
+                "8/8", // a setup file that does: every test
+                "all", // a Vitest that does not let dgf choose
+                "all", // nothing to go by
+                "all", // no test file imports it
+            ],
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// A stand-in for the runner, in Node: the protocol without Vitest.
     const FAKE: &str = r#"
 const fs = require('fs');

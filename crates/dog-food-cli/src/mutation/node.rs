@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -62,8 +62,20 @@ pub struct NodeTests {
     jobs: usize,
     /// When the whole run has to stop.
     budget: Budget,
+    /// Vitest: the test files that import a mutated file, when the run
+    /// without mutants took only those. They are every test from then on.
+    narrowed: OnceLock<Narrowed>,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
+}
+
+/// The test files a run narrowed to the mutated files takes.
+#[derive(Debug, PartialEq, Eq)]
+struct Narrowed {
+    files: Vec<String>,
+    /// How many there were, and how many the package has.
+    chosen: usize,
+    all: usize,
 }
 
 /// What the builds of the tests left behind.
@@ -166,6 +178,7 @@ impl NodeTests {
             warm,
             jobs,
             budget,
+            narrowed: OnceLock::new(),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -240,13 +253,25 @@ impl NodeTests {
                 "--no-progress",
                 &format!("--reporters={server}"),
             ]),
-            None => command.args([
-                "--watch",
-                &format!("--reporter={server}"),
-                "--coverage.enabled=false",
-            ]),
+            None => command
+                .args([
+                    "--watch",
+                    &format!("--reporter={server}"),
+                    "--coverage.enabled=false",
+                ])
+                .env("DGF_MUTATED", self.mutated_files()),
         };
         command
+    }
+
+    /// The mutated files, as the server reads them: a JSON list.
+    fn mutated_files(&self) -> String {
+        let files: BTreeSet<String> = self
+            .mutated
+            .iter()
+            .map(|f| f.to_string_lossy().replace('\\', "/"))
+            .collect();
+        serde_json::json!(files).to_string()
     }
 
     /// Does a run in a test runner kept alive for `project`, waiting for a free
@@ -388,7 +413,7 @@ impl NodeTests {
             Started::Ready(warm, status) => {
                 debug!(
                     "warm",
-                    "{name}: built and ran every test in {:.1} s; it stays alive for the mutants",
+                    "{name}: built and did its first run in {:.1} s; it stays alive for the mutants",
                     started.elapsed().as_secs_f64()
                 );
                 *slot = Slot::Running(warm);
@@ -462,6 +487,10 @@ impl NodeTests {
         let started = Instant::now();
         let mut status = TestRun::Passed;
         let mut merged = Report::default();
+        let files = match self.narrowed.get() {
+            Some(every) if files.is_empty() => &every.files,
+            _ => files,
+        };
         for (n, (project, files)) in self.runs(files).into_iter().enumerate() {
             let report = folder.join(format!("report-{n}.json"));
             let log = folder.join(exec::log_name(n));
@@ -618,6 +647,7 @@ impl NodeTests {
         wall: Duration,
         reached: &Path,
     ) -> Reach {
+        self.remember_narrowed(&report);
         // Each name is stored twice (Vitest's and Jest's spelling).
         let tests: Duration = report.times.values().sum::<Duration>() / 2;
         let mut per_file = wall.saturating_sub(tests);
@@ -658,6 +688,24 @@ impl NodeTests {
             add_reach(&mut reach, &line, &self.package);
         }
         reach
+    }
+
+    /// When the run without mutants took only the test files that import a
+    /// mutated file, no later run takes more.
+    fn remember_narrowed(&self, report: &Report) {
+        let Some((chosen, all)) = report.narrowed else {
+            return;
+        };
+        let files: BTreeSet<String> = report.home.values().cloned().collect();
+        debug!(
+            "reach",
+            "{chosen} of {all} test files import a mutated file: only they run"
+        );
+        let _ = self.narrowed.set(Narrowed {
+            files: files.iter().map(|f| pattern(f, self.runner)).collect(),
+            chosen,
+            all,
+        });
     }
 
     /// Runs the test files of the tests that failed with no mutant once more,
@@ -1236,6 +1284,19 @@ impl Engine for NodeTests {
             .collect()
     }
 
+    fn notes(&self) -> Vec<String> {
+        let narrowed = self.narrowed.get().filter(|n| n.chosen < n.all);
+        narrowed
+            .map(|n| {
+                format!(
+                    "{} of {} test files ran: the ones that import a mutated file",
+                    n.chosen, n.all
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
     fn crash_reason(&self, tag: &str) -> Option<String> {
         exec::crash_reason(&exec::runs_folder(&self.sandbox).join(tag))
     }
@@ -1507,12 +1568,18 @@ struct Report {
     /// Tests that queue a mock's next value: one that fails can leave the value
     /// for the next test that calls the mock.
     queuing: HashSet<String>,
+    /// The run took only the test files that import a mutated file: how many,
+    /// of how many.
+    narrowed: Option<(usize, usize)>,
 }
 
 #[derive(Deserialize)]
 struct JsonReport {
     #[serde(default, rename = "testResults")]
     files: Vec<JsonFile>,
+    /// Written by dgf's own reporter.
+    #[serde(default)]
+    narrowed: Option<(usize, usize)>,
 }
 
 #[derive(Deserialize)]
@@ -1552,6 +1619,7 @@ impl Report {
         self.home.extend(other.home);
         self.times.extend(other.times);
         self.queuing.extend(other.queuing);
+        self.narrowed = self.narrowed.or(other.narrowed);
         if self.first_failure.is_none() {
             self.first_failure = other.first_failure;
         }
@@ -1561,7 +1629,10 @@ impl Report {
         let parsed: Option<JsonReport> = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok());
-        let mut report = Report::default();
+        let mut report = Report {
+            narrowed: parsed.as_ref().and_then(|p| p.narrowed),
+            ..Report::default()
+        };
         for file in parsed.map(|p| p.files).unwrap_or_default() {
             let home = Path::new(&file.name)
                 .strip_prefix(package)
@@ -1713,6 +1784,61 @@ mod tests {
     }
 
     #[test]
+    fn after_a_narrowed_first_run_every_test_means_those_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for the runner: it reports the test files it was given.
+        let script = dir.path().join("vitest.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import { writeFileSync } from 'node:fs';
+const out = process.argv.find((a) => a.startsWith('--outputFile=')).slice('--outputFile='.length);
+const files = process.argv.slice(2).filter((a) => a.endsWith('.test.ts'));
+writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, assertionResults: [{ title: name, status: 'passed' }] })) }));
+"#,
+        )
+        .unwrap();
+        let tests = NodeTests {
+            warm: HashMap::new(),
+            jobs: 1,
+            budget: Budget::default(),
+            narrowed: OnceLock::new(),
+            built: Mutex::default(),
+            package: dir.path().to_path_buf(),
+            runner: Runner::Vitest,
+            script,
+            angular: Vec::new(),
+            sandbox: dir.path().to_path_buf(),
+            mutated: HashSet::new(),
+        };
+        let ran = |files: &[String]| {
+            let minute = Duration::from_secs(60);
+            let (_, report) = tests.run_once(files, &[], minute, dir.path()).unwrap();
+            let files: BTreeSet<String> = report.home.into_values().collect();
+            files.into_iter().collect::<Vec<_>>()
+        };
+        tests.remember_narrowed(&Report::default());
+        assert!(
+            ran(&[]).is_empty(),
+            "no file is named: the runner takes all"
+        );
+        assert!(tests.notes().is_empty());
+        let path = dir.path().join("first.json");
+        std::fs::write(
+            &path,
+            r#"{"testResults": [{"name": "a.test.ts", "assertionResults": [{"title": "a", "status": "passed"}]}], "narrowed": [1, 9]}"#,
+        )
+        .unwrap();
+        tests.remember_narrowed(&Report::read(&path, dir.path(), Runner::Vitest));
+        assert_eq!(ran(&[]), ["a.test.ts"]);
+        assert_eq!(ran(&["b.test.ts".to_string()]), ["b.test.ts"]);
+        assert_eq!(
+            tests.notes(),
+            ["1 of 9 test files ran: the ones that import a mutated file"]
+        );
+    }
+
+    #[test]
     fn a_run_that_was_cut_off_is_not_read_as_the_one_before_it() {
         let dir = tempfile::tempdir().unwrap();
         // A stand-in for the runner: with a mutant it reports a failure, without one it hangs.
@@ -1732,6 +1858,7 @@ process.exit(1);
             warm: HashMap::new(),
             jobs: 1,
             budget: Budget::default(),
+            narrowed: OnceLock::new(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Jest,
@@ -2088,6 +2215,7 @@ process.exit(1);
             warm: HashMap::new(),
             jobs: 1,
             budget: Budget::default(),
+            narrowed: OnceLock::new(),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -2116,6 +2244,7 @@ process.exit(1);
             warm: HashMap::new(),
             jobs: 1,
             budget: Budget::default(),
+            narrowed: OnceLock::new(),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2266,6 +2395,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             warm: HashMap::new(),
             jobs: 1,
             budget: Budget::default(),
+            narrowed: OnceLock::new(),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,
