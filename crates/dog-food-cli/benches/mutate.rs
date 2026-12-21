@@ -217,40 +217,51 @@ fn differences(all: &[Vec<Run>]) -> Vec<String> {
         .collect()
 }
 
+/// Every binary's runs of `sample`. The binaries take turns, so what else the
+/// machine does slows them all; the first round, which fills caches, is dropped.
+fn measure(sample: &Sample, args: &Args) -> Vec<Vec<Run>> {
+    let repos: Vec<PathBuf> = (0..args.binaries.len())
+        .map(|index| repository(sample, index))
+        .collect();
+    let mut all: Vec<Vec<Run>> = args.binaries.iter().map(|_| Vec::new()).collect();
+    for round in 0..=args.runs {
+        for (index, binary) in args.binaries.iter().enumerate() {
+            let run = run(binary, &repos[index], sample.file);
+            if round > 0 {
+                all[index].push(run);
+            }
+        }
+    }
+    all
+}
+
+fn print(binaries: &[PathBuf], all: &[Vec<Run>]) {
+    for (binary, runs) in binaries.iter().zip(all) {
+        println!(
+            "  mutants {:<14} baseline {:<14} build {:<14} {:>3} test runs, {} mutants  {}",
+            times(runs, |r| r.mutants),
+            times(runs, |r| r.baseline),
+            times(runs, |r| r.build),
+            runs[0].test_runs,
+            runs[0].verdicts.len(),
+            binary.display()
+        );
+    }
+    let differences = differences(all);
+    for difference in &differences {
+        println!("  verdict differs: {difference}");
+    }
+    if differences.is_empty() {
+        println!("  the same verdicts in every run");
+    }
+}
+
 fn main() {
     let args = args();
     println!("seconds: median (lowest) of {} runs", args.runs);
     for sample in &args.samples {
-        let repos: Vec<PathBuf> = (0..args.binaries.len())
-            .map(|index| repository(sample, index))
-            .collect();
-        let mut all: Vec<Vec<Run>> = args.binaries.iter().map(|_| Vec::new()).collect();
-        for round in 0..=args.runs {
-            for (index, binary) in args.binaries.iter().enumerate() {
-                let run = run(binary, &repos[index], sample.file);
-                if round > 0 {
-                    all[index].push(run);
-                }
-            }
-        }
+        let all = measure(sample, &args);
         println!("\n{}: {}", sample.name, sample.about);
-        for (binary, runs) in args.binaries.iter().zip(&all) {
-            println!(
-                "  mutants {:<14} baseline {:<14} build {:<14} {:>3} test runs, {} mutants  {}",
-                times(runs, |r| r.mutants),
-                times(runs, |r| r.baseline),
-                times(runs, |r| r.build),
-                runs[0].test_runs,
-                runs[0].verdicts.len(),
-                binary.display()
-            );
-        }
-        let differences = differences(&all);
-        for difference in &differences {
-            println!("  verdict differs: {difference}");
-        }
-        if differences.is_empty() {
-            println!("  the same verdicts in every run");
-        }
+        print(&args.binaries, &all);
     }
 }
