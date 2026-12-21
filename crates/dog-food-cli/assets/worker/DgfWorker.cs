@@ -49,6 +49,7 @@ namespace DogFood.Worker
         {
             var protocol = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = false };
             Console.SetOut(Console.Error);
+            Switches.Share();
             try
             {
                 return Serve(Path.GetFullPath(args[0]), protocol);
@@ -88,23 +89,22 @@ namespace DogFood.Worker
             return 0;
         }
 
-        /// Sets AppDomain data `name` while `run` runs.
-        internal static void With(string name, object value, Action run)
+        /// Runs `run`, whose tests note in `folder` which mutants they reach; without one, only runs it.
+        internal static void Recording(string folder, Action run)
         {
-            AppDomain.CurrentDomain.SetData(name, value);
+            Switches.Record(folder);
             try
             {
                 run();
             }
             finally
             {
-                AppDomain.CurrentDomain.SetData(name, null);
+                Switches.Record(null);
             }
         }
 
-        /// Runs the planned tests; the mutant switches read the plan from
-        /// AppDomain data "DgfPlan" while they run, and note in "DgfActivated"
-        /// the planned mutants that took effect. Then the kill check: each
+        /// Runs the planned tests; each one's start turns its mutant on, and
+        /// the switches note the planned mutants that took effect. Then the kill check: each
         /// failed test runs again with no mutant. One that fails again was
         /// failed by state this process carries (a static built with an
         /// earlier mutant on, a cached value), so no kill of this request can
@@ -126,10 +126,13 @@ namespace DogFood.Worker
             recorder.PlanActivated = activated;
             try
             {
-                With("DgfActivated", activated, () => With("DgfPlan", plan, () => suite.Run(plan.Keys, recorder)));
+                Switches.Plan(plan, activated);
+                suite.Run(plan.Keys, recorder);
             }
             finally
             {
+                recorder.End();
+                Switches.Plan(null, null);
                 recorder.Close();
                 recorder.Tell = null;
             }
@@ -219,7 +222,7 @@ namespace DogFood.Worker
         internal static void RunFiltered(string tests, string filter, string reach, Adapters adapters, Recorder recorder)
         {
             var context = new Context(RunSettings(), filter.Length == 0 ? null : filter);
-            With("DgfReach", reach, () =>
+            Recording(reach, () =>
             {
                 foreach (var executor in adapters.Executors.Values.Distinct())
                 {
@@ -327,7 +330,7 @@ namespace DogFood.Worker
                     List(File.ReadAllText(parts[1]).Trim());
                     break;
                 case "names":
-                    Program.With("DgfReach", reach, () => Suite.Run(File.ReadAllLines(parts[1]), recorder));
+                    Program.Recording(reach, () => Suite.Run(File.ReadAllLines(parts[1]), recorder));
                     break;
             }
         }
@@ -397,7 +400,7 @@ namespace DogFood.Worker
                     {
                         using (var self = Process.GetCurrentProcess())
                         {
-                            say("alive\t" + (long)clock.Elapsed.TotalSeconds + "\t" + results() + "\t" + AppDomain.CurrentDomain.GetData("DgfTest") + "\t" + ThreadPool.ThreadCount + "\t" + ThreadPool.PendingWorkItemCount + "\t" + self.WorkingSet64 + "\t" + GC.CollectionCount(2));
+                            say("alive\t" + (long)clock.Elapsed.TotalSeconds + "\t" + results() + "\t" + Switches.Test + "\t" + ThreadPool.ThreadCount + "\t" + ThreadPool.PendingWorkItemCount + "\t" + self.WorkingSet64 + "\t" + GC.CollectionCount(2));
                         }
                     }
                     catch (Exception error) when (error is IOException || error is ObjectDisposedException)
@@ -586,6 +589,61 @@ namespace DogFood.Worker
         }
     }
 
+    /// What the mutant switches read (see DgfMutants.cs): each mutated assembly
+    /// has its own copy of them, so the arrays are shared through AppDomain data.
+    internal static class Switches
+    {
+        private static readonly int[] Signal = { 0, -1, -1 };
+        private static readonly object[] State = new object[6];
+
+        /// Before the tests load. A worker started with one mutant on keeps it on.
+        public static void Share()
+        {
+            int id;
+            Signal[1] = int.TryParse(Environment.GetEnvironmentVariable("DGF_MUTANT"), out id) ? id : -1;
+            State[4] = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+            AppDomain.CurrentDomain.SetData("DgfSignal", Signal);
+            AppDomain.CurrentDomain.SetData("DgfState", State);
+        }
+
+        public static void Record(string folder)
+        {
+            State[2] = folder;
+            Volatile.Write(ref Signal[0], folder == null ? 0 : 1);
+        }
+
+        public static void Plan(Dictionary<string, int> plan, System.Collections.Concurrent.ConcurrentDictionary<string, bool> activated)
+        {
+            State[5] = activated;
+            State[1] = plan == null ? null : new HashSet<int>(plan.Values);
+            State[0] = plan;
+        }
+
+        public static string Test
+        {
+            get => State[3] as string;
+            set => State[3] = value;
+        }
+
+        /// The mutant on for the running test.
+        public static int On
+        {
+            get => Signal[1];
+            set
+            {
+                Signal[2] = -1;
+                Volatile.Write(ref Signal[1], value);
+            }
+        }
+
+        public static bool TookEffect(int id) => id >= 0 && Volatile.Read(ref Signal[2]) == id;
+
+        public static System.Collections.Concurrent.ConcurrentDictionary<int, bool> Pending =>
+            (System.Collections.Concurrent.ConcurrentDictionary<int, bool>)State[4];
+
+        public static string Reach => State[2] as string;
+    }
+
     /// Mutants the switches reached while no test was known: the adapter may
     /// report a test's start after the test began, and class fixtures run
     /// before it. They belong to the test that starts next (and its class).
@@ -603,9 +661,9 @@ namespace DogFood.Worker
         /// "test<TAB>mutant" lines for the pending mutants, which are no longer pending.
         private static string Take(string test)
         {
-            var pending = AppDomain.CurrentDomain.GetData("DgfPending") as System.Collections.Concurrent.ConcurrentDictionary<int, bool>;
+            var pending = Switches.Pending;
             var text = new System.Text.StringBuilder();
-            foreach (var id in pending?.Keys ?? Enumerable.Empty<int>())
+            foreach (var id in pending.Keys)
             {
                 bool ignored;
                 if (pending.TryRemove(id, out ignored))
@@ -755,7 +813,7 @@ namespace DogFood.Worker
         public string File;
     }
 
-    /// Tells the mutant switches which test runs (AppDomain data "DgfTest"),
+    /// Tells the mutant switches which test runs and which mutant is on in it,
     /// and keeps each test's result: all rows of a
     /// theory or test case source together, failed when any row failed.
     internal sealed class Recorder : IFrameworkHandle
@@ -790,8 +848,14 @@ namespace DogFood.Worker
 
         public void Start(string name)
         {
-            AppDomain.CurrentDomain.SetData("DgfTest", name);
-            Pending.Give(name, AppDomain.CurrentDomain.GetData("DgfReach") as string);
+            End();
+            Switches.Test = name;
+            int id;
+            if (Plan != null)
+            {
+                Switches.On = Plan.TryGetValue(name, out id) ? id : -1;
+            }
+            Pending.Give(name, Switches.Reach);
             if (Tell != null && name != open)
             {
                 Close();
@@ -844,7 +908,20 @@ namespace DogFood.Worker
             return Plan != null && PlanActivated != null && Plan.TryGetValue(test, out id) && PlanActivated.ContainsKey(test + "\t" + id);
         }
 
-        public void End() => AppDomain.CurrentDomain.SetData("DgfTest", null);
+        /// The running test is over: its mutant goes off, and if it took effect that is noted.
+        public void End()
+        {
+            var test = Switches.Test;
+            if (Plan != null && test != null)
+            {
+                if (Switches.TookEffect(Switches.On))
+                {
+                    PlanActivated.TryAdd(test + "\t" + Switches.On, true);
+                }
+                Switches.On = -1;
+            }
+            Switches.Test = null;
+        }
 
         public void Finish(string name, bool passed, long milliseconds, string file)
         {

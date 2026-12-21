@@ -2,6 +2,12 @@
 
 What each version changed for people who use `dgf`. A version is not released without a section here: CI and the release workflow check it, and the section becomes the notes of the GitHub release ([releasing](docs/releasing.md)). Links inside a section are full URLs, because the release page shows it too.
 
+## Unreleased
+
+Faster:
+
+- `dgf mutate --run` on C#: code that runs many times in a test (loops, parsers) is tested several times faster with xUnit v2 and MSTest, because asking which mutant is on now takes about a nanosecond instead of a few hundred. The run that finds which tests reach which mutants is faster too.
+
 ## 0.1.10
 
 Fixed:
