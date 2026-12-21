@@ -17,6 +17,7 @@ cargo run -p dog-food-core --example dump -- File.cs          # a file's syntax 
 cargo run --release -p dog-food-core --example bench -- <dir>  # parsing speed
 cargo run -p dog-food-core --example schemata -- File.cs      # a file with every mutant switched in
 cargo run -p dog-food-dup --bin dgf-dup-bench                 # duplication scores on the labelled corpus
+cargo bench -p dog-food-cli --bench mutate -- --dgf old.exe    # mutation runs, old dgf against this one: times and verdicts
 ```
 
 The repository checks itself with its own [dgf.toml](../dgf.toml) (warn above 5, fail above 6), in CI ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) and through `dgf changes` before merging.

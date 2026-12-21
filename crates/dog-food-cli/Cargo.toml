@@ -12,6 +12,10 @@ homepage.workspace = true
 name = "dgf"
 path = "src/main.rs"
 
+[[bench]]
+name = "mutate"
+harness = false
+
 [dependencies]
 dog-food-core.workspace = true
 dog-food-dup.workspace = true
