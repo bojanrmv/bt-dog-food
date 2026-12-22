@@ -8,10 +8,12 @@
 //   DGF_MUTANT  one mutant id, active for every test
 //   A run that records reach writes "test<TAB>mutant id" for every switch reached;
 //               the test is empty outside any test and inside a static
-//               constructor, a field initializer, a lazy cache's factory or
-//               EF Core's OnModelCreating, which run once, in whichever test
-//               comes first, for every test after it; then the test it ran
-//               in and the kind ("cctor" or "lazy") follow the id
+//               constructor, a field initializer, a lazy cache's factory,
+//               EF Core's OnModelCreating or a member that fills a static on
+//               first use (listed in the folder's "fills.txt"), which run
+//               once, in whichever test comes first, for every test after it;
+//               then the test it ran in and the kind ("cctor", "lazy" or
+//               "fill") follow the id
 //   In a planned run, the switch also notes each planned mutant that took
 //               effect in its test ("activated"): see Activated below; and it stops
 //               a mutant reached more often than its limit ("endless"): see Stop
@@ -527,7 +529,7 @@ namespace DogFood.Mutation
             /// Per mutant, in an array of one so that it counts in place.
             public readonly System.Collections.Concurrent.ConcurrentDictionary<int, int[]> Count =
                 new System.Collections.Concurrent.ConcurrentDictionary<int, int[]>();
-            /// The kinds written per mutant: 1 none, 2 "cctor", 4 "lazy".
+            /// The kinds written per mutant: 1 none, 2 "cctor", 4 "lazy", 8 "fill".
             public readonly System.Collections.Generic.Dictionary<int, int> Written =
                 new System.Collections.Generic.Dictionary<int, int>();
             /// The values checked: the mutant's id for "same", -id - 1 for "changed".
@@ -548,7 +550,7 @@ namespace DogFood.Mutation
             /// Whether `id` has not been written with `kind` yet.
             public bool FirstOf(int id, string kind)
             {
-                var bit = kind == null ? 1 : kind == "cctor" ? 2 : 4;
+                var bit = kind == null ? 1 : kind == "cctor" ? 2 : kind == "lazy" ? 4 : 8;
                 lock (Written)
                 {
                     int written;
@@ -588,7 +590,7 @@ namespace DogFood.Mutation
                 NoteHits(folder, test, id, hit);
                 return;
             }
-            var kind = RunsOnceKind();
+            var kind = RunsOnceKind(folder);
             if (test.Length == 0)
             {
                 Pending(id, kind != null);
@@ -612,8 +614,8 @@ namespace DogFood.Mutation
         /// Reached in code that runs once for every test after it: outside
         /// any test, with the test it ran in and the kind after the id. A
         /// static constructor ("cctor") runs once per process, whatever
-        /// tests it is first seen in; a lazy fill ("lazy") that dgf finds
-        /// in two tests of one process runs for each test.
+        /// tests it is first seen in; a lazy fill ("lazy", "fill") that dgf
+        /// finds in two tests of one process runs for each test.
         private static string ReachLine(string test, int id, string kind)
         {
             return test.Length > 0 && kind != null
@@ -624,33 +626,69 @@ namespace DogFood.Mutation
         /// What code that runs once for every test after it is on the stack:
         /// "cctor" for a static constructor (field initializers are part of
         /// it) of another type, "lazy" for a lazy cache filling a value on
-        /// first use, null for neither. A static constructor counts over a
-        /// lazy fill inside it. Every frame is read: with inlining, skipping
+        /// first use, "fill" for a member that fills a static on first use,
+        /// null for none. A static constructor counts over a lazy fill, and
+        /// that over a member's. Every frame is read: with inlining, skipping
         /// a fixed number could skip it.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static string RunsOnceKind()
+        private static string RunsOnceKind(string folder)
         {
             var frames = new System.Diagnostics.StackTrace(false).GetFrames();
             if (frames == null)
             {
                 return null;
             }
-            string kind = null;
+            var found = new System.Collections.Generic.HashSet<string>();
             foreach (var frame in frames)
             {
-                var found = RunsOnce(frame.GetMethod());
-                if (found == "cctor")
-                {
-                    return found;
-                }
-                kind = kind ?? found;
+                found.Add(RunsOnce(frame.GetMethod(), folder) ?? "");
             }
-            return kind;
+            return System.Array.Find(Kinds, found.Contains);
         }
 
-        /// "cctor" for a static constructor, "lazy" for a lazy cache, other
-        /// than dog-food's own; null otherwise.
-        private static string RunsOnce(System.Reflection.MethodBase method)
+        /// The kinds of code that runs once, the one that counts most first.
+        private static readonly string[] Kinds = { "cctor", "lazy", "fill" };
+
+        /// "Type.member" for each member that fills a static on first use.
+        private static System.Collections.Generic.HashSet<string> fills;
+
+        private static bool FillsStatic(System.Reflection.MethodBase method, string folder)
+        {
+            if (fills == null)
+            {
+                var path = System.IO.Path.Combine(folder, "fills.txt");
+                fills = new System.Collections.Generic.HashSet<string>(
+                    System.IO.File.Exists(path) ? System.IO.File.ReadAllLines(path) : new string[0]);
+            }
+            return fills.Count > 0 && fills.Contains(MemberOf(method));
+        }
+
+        /// "Type.member" as the source has it: a lambda, a local function, an
+        /// iterator and an async method belong to the member they are written in,
+        /// which the compiler names between "<" and ">".
+        private static string MemberOf(System.Reflection.MethodBase method)
+        {
+            var name = method.Name;
+            var type = method.DeclaringType;
+            while (type != null && type.Name.StartsWith("<"))
+            {
+                name = name.StartsWith("<") || type.Name.StartsWith("<>") ? name : type.Name;
+                type = type.DeclaringType;
+            }
+            return (type == null ? "" : type.Name.Split('`')[0]) + "." + Written(name);
+        }
+
+        /// The member's name in one the compiler made of it: "Get" of "<Get>b__0".
+        private static string Written(string name)
+        {
+            var start = name.LastIndexOf('<') + 1;
+            var end = name.IndexOf('>', start);
+            return end > start ? name.Substring(start, end - start) : name;
+        }
+
+        /// "cctor" for a static constructor, "lazy" for a lazy cache, "fill" for
+        /// a member that fills a static, other than dog-food's own; null otherwise.
+        private static string RunsOnce(System.Reflection.MethodBase method, string folder)
         {
             if (method == null || method.DeclaringType == typeof(DgfMutants))
             {
@@ -661,7 +699,7 @@ namespace DogFood.Mutation
             {
                 return "cctor";
             }
-            return FillsLazily(method) ? "lazy" : null;
+            return FillsLazily(method) ? "lazy" : FillsStatic(method, folder) ? "fill" : null;
         }
 
         /// Code that runs once per key or value and is cached for every caller
