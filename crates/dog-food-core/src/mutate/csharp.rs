@@ -30,15 +30,20 @@ impl Rules for CSharp {
         found.mutator == "relational" && compares_dates(found.node, src)
     }
 
-    /// A comparison whose operands have no side effects (`a.Count > limit`),
-    /// or an `if` condition that becomes `false`: the switch can work out the
-    /// mutated value next to the original's. Never in a lambda or a query,
+    /// A mutant whose value the switch can work out next to the original's
+    /// (see `probed_kind`). Never in a lambda or a query,
     /// which may be an expression tree that a query provider translates
     /// (only calls without parameters, such as the switch, get evaluated
     /// there), and never where the site declares a variable, which an
     /// argument of a call would leave unassigned after it.
     fn probe(&self, found: &Found, site: &Site, src: &[u8]) -> bool {
-        plain_site(found.node, site) && safe_place(found.node, src) && probed_kind(found)
+        safe_place(found.node, src)
+            && match found.mutator {
+                // Checked where the condition or the left side is, not at the site.
+                "conditional" => condition_reads(found.node, src),
+                "nullcoalescing" => becomes_its_left(found, src),
+                _ => plain_site(found.node, site) && probed_kind(found, src),
+            }
     }
 
     fn ignored(&self, found: &Found, src: &[u8], methods: &MethodFilter) -> Option<String> {
@@ -62,20 +67,192 @@ fn safe_place(node: Node, src: &[u8]) -> bool {
     !in_lambda_or_query(node) && declared(node, src).is_empty()
 }
 
-/// A comparison of operands without side effects, or a condition that becomes `false`.
-fn probed_kind(found: &Found) -> bool {
+/// A comparison of operands without side effects, a condition that only
+/// reads and becomes `false`, or `a && b` and `a || b` where working out `b`
+/// when the original does not cannot throw.
+fn probed_kind(found: &Found, src: &[u8]) -> bool {
     let node = found.node;
+    let operand = |field: &str| {
+        node.child_by_field_name(field)
+            .filter(|_| node.kind() == "binary_expression")
+    };
     match found.mutator {
-        "relational" => {
-            node.kind() == "binary_expression"
-                && ["left", "right"]
-                    .iter()
-                    .all(|f| node.child_by_field_name(f).is_some_and(side_effect_free))
+        "relational" => ["left", "right"]
+            .iter()
+            .all(|f| operand(f).is_some_and(side_effect_free)),
+        "logical" => {
+            operand("left").is_some_and(side_effect_free)
+                && operand("right").is_some_and(|right| never_throws(right, src))
         }
-        "condition" => found.replacement == "false",
+        "condition" => found.replacement == "false" && only_reads(node, src),
         _ => false,
     }
 }
+
+/// `c` of `c ? a : b` only reads, so nothing is lost where a mutant skips it.
+fn condition_reads(node: Node, src: &[u8]) -> bool {
+    node.child_by_field_name("condition")
+        .is_some_and(|condition| only_reads(condition, src))
+}
+
+/// `a ?? b` that becomes `a`: a change only where `a` is null.
+fn becomes_its_left(found: &Found, src: &[u8]) -> bool {
+    found.node.start_byte() == found.site.start
+        && found
+            .node
+            .child_by_field_name("left")
+            .is_some_and(|left| found.replacement == text(left, src))
+}
+
+/// Whether evaluating `node` cannot throw: literals, and locals, parameters
+/// and fields (by their lower-case names: a property can throw), compared
+/// and negated.
+fn never_throws(node: Node, src: &[u8]) -> bool {
+    match node.kind() {
+        "identifier" => text(node, src).starts_with(|c: char| c == '_' || c.is_lowercase()),
+        "integer_literal" | "real_literal" | "boolean_literal" | "null_literal"
+        | "string_literal" | "character_literal" => true,
+        "parenthesized_expression" | "prefix_unary_expression" | "binary_expression" => {
+            side_effect_free(node)
+                && !has_operator(node, &["/", "%"])
+                && parts_never_throw(node, src)
+        }
+        _ => false,
+    }
+}
+
+fn parts_never_throw(node: Node, src: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let parts: Vec<Node> = node.named_children(&mut cursor).collect();
+    parts.into_iter().all(|part| never_throws(part, src))
+}
+
+fn has_operator(node: Node, operators: &[&str]) -> bool {
+    node.child_by_field_name("operator")
+        .is_some_and(|op| operators.contains(&op.kind()))
+}
+
+/// Methods of the base library that only read. One called without an object
+/// or a type in front is the file's own.
+const READERS: &[&str] = &[
+    "All",
+    "Any",
+    "Compare",
+    "CompareTo",
+    "Contains",
+    "ContainsKey",
+    "ContainsValue",
+    "Count",
+    "EndsWith",
+    "Equals",
+    "GetType",
+    "HasFlag",
+    "IndexOf",
+    "IsDefined",
+    "IsDigit",
+    "IsLetter",
+    "IsLetterOrDigit",
+    "IsMatch",
+    "IsNaN",
+    "IsNullOrEmpty",
+    "IsNullOrWhiteSpace",
+    "IsUpper",
+    "IsLower",
+    "IsWhiteSpace",
+    "LastIndexOf",
+    "ReferenceEquals",
+    "SequenceEqual",
+    "StartsWith",
+    "Substring",
+    "ToLower",
+    "ToLowerInvariant",
+    "ToString",
+    "ToUpper",
+    "ToUpperInvariant",
+    "Trim",
+    "TrimEnd",
+    "TrimStart",
+];
+
+/// Whether evaluating `node` changes nothing, though it may throw: what
+/// `side_effect_free` allows, patterns, indexers, and calls of methods that
+/// only read, with lambdas that only read.
+fn only_reads(node: Node, src: &[u8]) -> bool {
+    let allowed = match node.kind() {
+        "invocation_expression" => node
+            .child_by_field_name("function")
+            .is_some_and(|f| READERS.contains(&called_name(f, src))),
+        "prefix_unary_expression" => node
+            .child(0)
+            .is_some_and(|op| matches!(op.kind(), "-" | "+" | "!" | "~")),
+        kind => READS.contains(&kind),
+    };
+    let mut cursor = node.walk();
+    let parts: Vec<Node> = node.named_children(&mut cursor).collect();
+    allowed && parts.into_iter().all(|part| only_reads(part, src))
+}
+
+/// `Any` of `items.Any`, `list?.Any` and `Any<int>`.
+fn called_name<'s>(function: Node, src: &'s [u8]) -> &'s str {
+    if matches!(function.kind(), "identifier" | "generic_name") {
+        return "";
+    }
+    let name = text(function, src);
+    let name = name.split('<').next().unwrap_or(name);
+    name.rsplit(['.', '?']).next().unwrap_or(name).trim()
+}
+
+const READS: &[&str] = &[
+    "and_pattern",
+    "argument",
+    "argument_list",
+    "array_rank_specifier",
+    "array_type",
+    "as_expression",
+    "base_expression",
+    "binary_expression",
+    "boolean_literal",
+    "bracketed_argument_list",
+    "cast_expression",
+    "character_literal",
+    "character_literal_content",
+    "comment",
+    "conditional_access_expression",
+    "constant_pattern",
+    "default_expression",
+    "element_access_expression",
+    "element_binding_expression",
+    "escape_sequence",
+    "generic_name",
+    "identifier",
+    "implicit_parameter",
+    "integer_literal",
+    "is_expression",
+    "is_pattern_expression",
+    "lambda_expression",
+    "member_access_expression",
+    "member_binding_expression",
+    "negated_pattern",
+    "null_literal",
+    "nullable_type",
+    "or_pattern",
+    "parameter",
+    "parameter_list",
+    "parenthesized_expression",
+    "parenthesized_pattern",
+    "predefined_type",
+    "qualified_name",
+    "real_literal",
+    "relational_pattern",
+    "sizeof_expression",
+    "string_literal",
+    "string_literal_content",
+    "this_expression",
+    "type_argument_list",
+    "type_pattern",
+    "typeof_expression",
+    "verbatim_string_literal",
+];
 
 /// Whether `node` is inside a lambda, an anonymous method or a query.
 fn in_lambda_or_query(node: Node) -> bool {

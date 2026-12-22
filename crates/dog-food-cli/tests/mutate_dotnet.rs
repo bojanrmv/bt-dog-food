@@ -143,7 +143,7 @@ fn compile_switched(fixture: &str, framework: &str) {
     );
     write(
         "Dgf.cs",
-        "public static class Dgf {\n    public static bool Is(int id) => System.Environment.GetEnvironmentVariable(\"DGF\") == id.ToString();\n    public static bool Probing => false;\n    public static bool Check(bool o, int a, bool x) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y, int c, bool z) => o;\n    public static int Among(int a, int b) => a;\n    public sealed class Held<T> { public readonly T Value; public Held(T value) { Value = value; } }\n}\n",
+        "public static class Dgf {\n    public static bool Is(int id) => System.Environment.GetEnvironmentVariable(\"DGF\") == id.ToString();\n    public static bool Probing => false;\n    public static bool Check(bool o, int a, bool x) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y, int c, bool z) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y, int c, bool z, int d, bool w) => o;\n    public static T Filled<T>(T left, int id) => left;\n    public static bool Enter(int a, int b) => true;\n    public static bool Exit(int a, bool value) => value;\n    public static int Among(int a, int b) => a;\n    public sealed class Held<T> { public readonly T Value; public Held(T value) { Value = value; } }\n}\n",
     );
     write(fixture, &switched);
     let output = Command::new("dotnet")
@@ -319,6 +319,23 @@ fn mutation_runs_on_a_dotnet_solution() {
         "killed"
     );
     assert_eq!(outcome(&first, "Unused.Twice", 5, "*"), "no-coverage");
+    // False in its only test, but the mutant also leaves out the `Add`.
+    assert_eq!(
+        outcome(&first, "Seen.Note", 12, "!seen.Add(x) -> false"),
+        "killed"
+    );
+    // The choice is `member` in every test: nothing to run.
+    let choice = mutant(&first, "Seen.Fee", 21, "member && !abroad -> true");
+    assert_eq!(choice["outcome"], "survived");
+    assert_eq!(choice["unchanged"], true, "{choice}");
+    assert_eq!(
+        mutant(&first, "Seen.Fee", 21, "&& -> ||")["unchanged"],
+        true
+    );
+    assert_eq!(
+        outcome(&first, "Seen.First", 19, "xs[0] > 3 -> true"),
+        "killed"
+    );
     // Its test fails with its class fixture used before, mutant or not: only
     // the kill check with a new fixture can tell that the mutant did it.
     assert_eq!(outcome(&first, "Stock.Sell", 8, "+= -> -="), "killed");

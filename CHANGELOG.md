@@ -18,6 +18,7 @@ Faster:
 - `dgf mutate --run` on C# with xUnit v2: where class or collection fixtures take 100 ms or more, they are built once for many mutants instead of once for each mutant of a test. 80 mutants, two broad tests and a fixture of 1 s: 2 s where it took 13 s.
 - `dgf mutate --run` on C#: mutants in tables of constants (private static readonly fields of literals, and arrays and collections of them) run in warm test processes with the tests that read the field. Each needed a new process, and every test when none failed. 9 such mutants: 0.5 s where they took 5 s.
 - `dgf mutate --run` on C# with several test projects: a mutant in code that runs outside any test (a static constructor, a lazy cache) starts with the test project whose tests ran that code, and the other projects do not run once a test failed.
+- `dgf mutate --run` on C#: more mutants survive without a run when no test changes their value: conditions of `?:`, `&&` and `||` between simple values, and `a ?? b` that becomes `a`. The others of these run only with the tests that change their value.
 - `dgf mutate --run` on C# with a test filter on categories, traits or other properties (`Category!=Slow`): the run that finds which tests reach which mutants is split over several workers, as it was only without such a filter.
 
 Fixed:
@@ -31,6 +32,7 @@ Fixed:
 - `dgf analyze` on Rust counts each `&&` of a `let` chain (`if let Some(x) = a && b`), so some scores go up.
 - Cognitive complexity in C# and TypeScript: a `?:` inside the last part of another, and a loop right after `else`, count as nested, so some scores go up.
 - `dgf mutate` on C#: a mutant in a method that fills a static value on first use (`built ??= Build()`) gets the same verdict in every run. It ran only with the test that happened to ask for the value first; now it runs with every test.
+- `dgf mutate` on C#: an `if` condition that becomes `false` is no longer listed as a survivor without a run when evaluating it does more than read (`if (!seen.Add(x))`) or throws in a test. It runs with its tests.
 - `dgf mutate` on Microsoft.Testing.Platform projects (xUnit v3, the MSTest runner, TUnit): test filters have the whole syntax of `dotnet test --filter`. `!=`, `!~`, `&` and categories ran the wrong tests or none.
 - `dgf mutate` on C# with xUnit v2: where class or collection fixtures take seconds, killed mutants are no longer reported as timeouts. The time limit now counts the fixtures, and each such mutant waited for it twice.
 - `dgf hook install` and the VS Code extension work on Windows with a `dgf` from `dotnet tool install -g dgf`, and the hook with one from a tool manifest. The hook blocked every commit, and the extension did not start. Run `dgf hook install` again in repositories that have the hook.
