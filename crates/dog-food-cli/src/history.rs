@@ -1,12 +1,12 @@
 //! Snapshots of past `dgf analyze --save-history` runs, and the overview
 //! `dgf history` builds from them: trends over time and the biggest movers.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::changes::stable_name;
+use crate::changes::{pair_up, stable_name};
 use crate::limits::{Level, Status};
 use crate::report::Run;
 
@@ -191,19 +191,27 @@ impl Overview {
 }
 
 /// Functions whose score differs between two snapshots, matched by file and
-/// stable name (see `changes::keyed`).
+/// name; of those that share both, the ones with the same score first.
 pub fn movers(first: &Snapshot, last: &Snapshot) -> Vec<Mover> {
-    let old = scores(first);
-    let new = scores(last);
+    let (old, new) = (&first.functions, &last.functions);
+    let pairs = pair_up(
+        old,
+        new,
+        |(file, name, _)| format!("{file}\u{0}{}", stable_name(name)),
+        &[|a, b| a.2 == b.2, |_, _| true],
+    );
+    let kept: HashSet<usize> = pairs.iter().copied().flatten().collect();
     let limits = last.summary.limits;
     let mut movers: Vec<Mover> = new
         .iter()
-        .map(|(key, (file, name, score))| {
-            mover(file, name, old.get(key).map(|o| o.2), Some(*score), limits)
+        .zip(pairs)
+        .map(|((file, name, score), before)| {
+            mover(file, name, before.map(|at| old[at].2), Some(*score), limits)
         })
         .chain(
             old.iter()
-                .filter(|(key, _)| !new.contains_key(*key))
+                .enumerate()
+                .filter(|(at, _)| !kept.contains(at))
                 .map(|(_, (file, name, score))| mover(file, name, Some(*score), None, limits)),
         )
         .filter(|m| m.delta != 0)
@@ -221,25 +229,6 @@ fn mover(file: &str, name: &str, before: Option<u32>, after: Option<u32>, limits
         delta: i64::from(after.unwrap_or(0)) - i64::from(before.unwrap_or(0)),
         status: after.map_or(Status::Ok, |score| limits.status(score)),
     }
-}
-
-type Entry<'a> = (&'a str, &'a str, u32);
-
-fn scores(snapshot: &Snapshot) -> HashMap<String, Entry<'_>> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    snapshot
-        .functions
-        .iter()
-        .map(|(file, name, score)| {
-            let stable = format!("{file}\u{0}{}", stable_name(name));
-            let count = seen.entry(stable.clone()).or_insert(0);
-            *count += 1;
-            (
-                format!("{stable}#{count}"),
-                (file.as_str(), name.as_str(), *score),
-            )
-        })
-        .collect()
 }
 
 /// `2026-10-22 08:25:03` (UTC) for seconds since 1970.
@@ -325,6 +314,8 @@ mod tests {
                 ("a.rs", "shrink", 9),
                 ("a.rs", "same", 3),
                 ("a.rs", "gone", 4),
+                ("a.rs", "overload", 6),
+                ("a.rs", "overload", 1),
             ],
         );
         let last = snapshot(
@@ -334,6 +325,8 @@ mod tests {
                 ("a.rs", "shrink", 5),
                 ("a.rs", "same", 3),
                 ("b.rs", "added", 7),
+                ("a.rs", "overload", 1),
+                ("a.rs", "overload", 6),
             ],
         );
         let found: Vec<(String, i64, Status)> = movers(&first, &last)
