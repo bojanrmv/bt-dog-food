@@ -2178,30 +2178,45 @@ fn next_tests(
     order.sort_by_key(|(id, tests)| (tests.len(), *id));
     let mut load: HashMap<&String, u32> = HashMap::new();
     let mut by_mutant = HashMap::new();
-    for (id, mut tests) in order {
-        tests.sort_by_key(|t| {
-            let time = reach.times.get(*t).copied().unwrap_or_default();
-            let shared = alone.is_some_and(|alone| !alone.contains(*t));
-            let queues = if reach.queuing.contains(*t) {
+    for (id, tests) in order {
+        let cost = |t: &String| {
+            let time = reach.times.get(t).copied().unwrap_or_default();
+            let shared = alone.is_some_and(|alone| !alone.contains(t));
+            let queues = if reach.queuing.contains(t) {
                 NEEDS_A_PACK
             } else {
                 Duration::ZERO
             };
-            let again = match reach.again.get(*t) {
+            let again = match reach.again.get(t) {
                 _ if shared => attempts::one_more(t, reach),
                 Some(again) => *again,
                 None => ONE_MORE_PACK,
             };
             let more = again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0);
-            (reach.first.get(&id) != Some(*t), time + queues + more)
-        });
-        tests.truncate(count.max(tried.get(&id).map_or(0, BTreeSet::len) + 1));
-        for test in &tests {
+            (reach.first.get(&id) != Some(t), time + queues + more)
+        };
+        let most = count.max(tried.get(&id).map_or(0, BTreeSet::len) + 1);
+        let chosen = cheapest(tests, most, cost);
+        for test in &chosen {
             *load.entry(*test).or_default() += 1;
         }
-        by_mutant.insert(id, tests.into_iter().cloned().collect::<BTreeSet<_>>());
+        by_mutant.insert(id, chosen.into_iter().cloned().collect::<BTreeSet<_>>());
     }
     by_mutant
+}
+
+/// The `most` tests with the lowest cost, the first ones of an equal cost.
+fn cheapest<C: Ord>(tests: Vec<&String>, most: usize, cost: impl Fn(&String) -> C) -> Vec<&String> {
+    if tests.len() <= most {
+        return tests;
+    }
+    let costs = tests.iter().enumerate().map(|(place, t)| (cost(t), place));
+    let mut costs: Vec<(C, usize)> = costs.collect();
+    costs.select_nth_unstable(most);
+    costs[..most]
+        .iter()
+        .map(|(_, place)| tests[*place])
+        .collect()
 }
 
 /// Up to three tests that reach `mutant`, with their files: where a test
@@ -3983,5 +3998,20 @@ mod tests {
     fn fnv_is_stable_and_separates_parts() {
         assert_eq!(fnv(&[b"abc"]), fnv(&[b"abc"]));
         assert_ne!(fnv(&[b"ab", b"c"]), fnv(&[b"a", b"bc"]));
+    }
+
+    #[test]
+    fn the_cheapest_tests_are_chosen_and_the_first_of_equal_ones() {
+        let names = ["a", "b", "c", "d", "e"].map(String::from);
+        let costs = HashMap::from([("a", 3), ("b", 1), ("c", 2), ("d", 1), ("e", 2)]);
+        let chosen = |most| {
+            let all = names.iter().collect();
+            let found = cheapest(all, most, |t| costs[t.as_str()]);
+            found.into_iter().cloned().collect::<BTreeSet<_>>()
+        };
+        assert_eq!(chosen(1), set(&["b"]));
+        assert_eq!(chosen(2), set(&["b", "d"]));
+        assert_eq!(chosen(3), set(&["b", "c", "d"]));
+        assert_eq!(chosen(9), names.clone().into());
     }
 }
