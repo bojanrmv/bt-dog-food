@@ -10,7 +10,8 @@
 // the control file then only names the plan.
 //
 // Same requests and replies as dog-food's VSTest worker:
-//   plan<TAB>file[<TAB>nocheck]   file of "test<TAB>mutant id" lines: run those tests, each with its mutant;
+//   plan<TAB>file[<TAB>nocheck]   file of "test<TAB>mutant id:limit" lines: run those tests, each with its mutant,
+//                                 which the switches stop once the test reached it more often than the limit;
 //                                 a failed test runs again at once with no mutant (the kill check) unless
 //                                 "nocheck", and one that fails again marks every failed test polluted
 //   kill<TAB>file                 run the tests named in the file in that order and stop at the first
@@ -177,7 +178,9 @@ namespace DogFood.Mtp
         /// dgf reads itself when it stops a run at its time limit.
         private async Task Plan(string file, bool check, Results results)
         {
-            var rows = File.ReadAllLines(file).Select(Row).Where(r => r.Id >= 0 && byName.ContainsKey(r.Name)).ToList();
+            var lines = File.ReadAllLines(file);
+            control.Planned = lines.Where(l => l.LastIndexOf('\t') > 0).GroupBy(l => Row(l).Name).ToDictionary(g => g.Key, g => g.Last().Substring(g.Key.Length + 1));
+            var rows = lines.Select(Row).Where(r => r.Id >= 0 && byName.ContainsKey(r.Name)).ToList();
             var activated = file + ".activated";
             nodes.Started = name => Write("running\t" + name);
             nodes.Passed = (name, ms, source) =>
@@ -236,7 +239,7 @@ namespace DogFood.Mtp
                 var alive = set.Where(r => !killed.Contains(r.Id)).ToList();
                 if (alive.Count > 0)
                 {
-                    File.WriteAllLines(setFile, alive.Select(r => r.Name + "\t" + r.Id));
+                    File.WriteAllLines(setFile, alive.Select(r => r.Name + "\t" + control.Planned[r.Name]));
                     control.Set("", -1, null, activated, setFile);
                     polluted |= await RunTurn(alive, mutantOf, killed, check, failed, results);
                 }
@@ -350,7 +353,7 @@ namespace DogFood.Mtp
         private static (string Name, int Id) Row(string row)
         {
             var tab = row.LastIndexOf('\t');
-            return tab > 0 && int.TryParse(row.Substring(tab + 1), out var id) ? (row.Substring(0, tab), id) : ("", -1);
+            return tab > 0 && int.TryParse(row.Substring(tab + 1).Split(':')[0], out var id) ? (row.Substring(0, tab), id) : ("", -1);
         }
 
         /// Which test reaches what is known one test at a time, unless the
@@ -405,7 +408,7 @@ namespace DogFood.Mtp
     /// The control file the switches read: four bytes that change with each
     /// run, then "test\nmutant id\nreach folder\nactivated file\nplan" in UTF-8.
     /// With a plan the switches ask xUnit which test runs: the plan is a file
-    /// of "test<TAB>mutant id" lines, or NoPlan for none.
+    /// of "test<TAB>mutant id:limit" lines, or NoPlan for none.
     internal sealed class Control : IDisposable
     {
         private const int Size = 64 * 1024;
@@ -426,6 +429,9 @@ namespace DogFood.Mtp
 
         public string Path { get; }
 
+        /// Each test's "mutant id:limit" in the plan that runs.
+        public Dictionary<string, string> Planned { get; set; } = new Dictionary<string, string>();
+
         public static Control Create()
         {
             return new Control(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dgf-control-" + Guid.NewGuid().ToString("N") + ".bin"));
@@ -433,7 +439,8 @@ namespace DogFood.Mtp
 
         public void Set(string test, int mutant, string? reach, string? activated, string? plan)
         {
-            var text = Encoding.UTF8.GetBytes(test + "\n" + mutant + "\n" + (reach ?? "") + "\n" + (activated ?? "") + "\n" + (plan ?? ""));
+            var id = mutant >= 0 && Planned.TryGetValue(test, out var planned) ? planned : mutant.ToString();
+            var text = Encoding.UTF8.GetBytes(test + "\n" + id + "\n" + (reach ?? "") + "\n" + (activated ?? "") + "\n" + (plan ?? ""));
             view.Write(4, text.Length);
             view.WriteArray(8, text, 0, Math.Min(text.Length, Size - 8));
             view.Write(0, ++generation);

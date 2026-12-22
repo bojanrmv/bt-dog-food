@@ -109,6 +109,9 @@ pub struct Report {
     pub rows: Vec<Row>,
     /// After a plan: the (test, mutant) pairs whose mutant took effect.
     pub activated: BTreeSet<(String, usize)>,
+    /// After a plan: the pairs stopped because the test reached the mutant
+    /// far more often than without mutants.
+    pub endless: BTreeSet<(String, usize)>,
     /// After a plan: failed tests that fail without their mutant too.
     pub polluted: BTreeSet<String>,
     /// Tests that said they started and have reported no result.
@@ -183,8 +186,10 @@ impl Stuck {
 impl Report {
     /// Takes in what `line` says about the request's tests.
     fn read(&mut self, line: &str) {
-        if let Some(pair) = activated(line) {
-            self.activated.insert(pair);
+        if let Some(pair) = line.strip_prefix("activated\t") {
+            let noted = exec::Noted::read(pair);
+            self.activated.extend(noted.activated);
+            self.endless.extend(noted.endless);
         } else if let Some(test) = line.strip_prefix("polluted\t") {
             self.polluted.insert(test.trim().to_string());
         } else if let Some(test) = line.strip_prefix("running\t") {
@@ -197,12 +202,6 @@ impl Report {
             self.rows.push(row);
         }
     }
-}
-
-/// An "activated" line: test, mutant id.
-fn activated(line: &str) -> Option<(String, usize)> {
-    let (test, id) = line.strip_prefix("activated\t")?.rsplit_once('\t')?;
-    Some((test.to_string(), id.trim().parse().ok()?))
 }
 
 /// A "result" line: test, passed or failed, milliseconds, source file, and

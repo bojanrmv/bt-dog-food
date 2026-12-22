@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::exec::{self, error_location, fresh_folder, lines_in, write_plan, Located};
+use super::exec::{self, error_location, fresh_folder, lines_of, write_plan, Located};
 use super::sandbox::FileMutants;
 use super::types::{self, TypeCheck};
 use super::warm::{self, Started, Warm, WarmRun};
@@ -689,9 +689,10 @@ impl NodeTests {
             startup,
             duration: wall,
             whole_homes: true,
+            hits: exec::Hits::read(reached),
             ..Reach::default()
         };
-        for line in lines_in(reached) {
+        for line in lines_of(reached, "reach-") {
             add_reach(&mut reach, &line, &self.package);
         }
         reach
@@ -1136,13 +1137,7 @@ fn pack_results(
     plan: &[(String, usize)],
     took_effect: &str,
 ) -> TestResults {
-    let activated: BTreeSet<(String, usize)> = took_effect
-        .lines()
-        .filter_map(|line| {
-            let (test, id) = line.rsplit_once('\t')?;
-            Some((test.to_string(), id.trim().parse().ok()?))
-        })
-        .collect();
+    let exec::Noted { activated, endless } = exec::Noted::read(took_effect);
     let polluted = plan
         .iter()
         .filter(|pair| outcome.get(&pair.0) == Some(&false) && !activated.contains(*pair))
@@ -1151,6 +1146,7 @@ fn pack_results(
     TestResults {
         polluted,
         activated: Some(activated),
+        endless,
         ..TestResults::of(outcome)
     }
 }
@@ -1226,7 +1222,7 @@ impl Engine for NodeTests {
     ) -> Result<PackRun, String> {
         let folder = fresh_folder(&self.sandbox, tag)?;
         let plan = folder.join("plan.txt");
-        write_plan(&plan, &pack.plan)?;
+        write_plan(&plan, &pack.plan, &reach.hits)?;
         let activated = folder.join("activated.txt");
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
         let files = self.files_for(&tests, reach);

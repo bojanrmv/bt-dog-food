@@ -323,6 +323,8 @@ pub struct Reach {
     pub duration: Duration,
     /// Each test's time in the run without mutants.
     pub times: HashMap<String, Duration>,
+    /// How often tests reach mutants, where that is often.
+    pub hits: exec::Hits,
     /// What one more test run with a test costs besides the test (the fixtures
     /// it needs), where the runner tells.
     pub again: HashMap<String, Duration>,
@@ -459,6 +461,9 @@ pub struct TestResults {
     /// test; `None` when the run cannot tell (a runner without the check).
     /// A planned pair not here ran the original code: its pass says nothing.
     pub activated: Option<BTreeSet<(String, usize)>>,
+    /// The (test, mutant) pairs stopped because the test reached the mutant
+    /// far more often than without mutants: an endless loop.
+    pub endless: BTreeSet<(String, usize)>,
     /// The run stopped at its time limit; these results are what it reported first.
     pub timed_out: bool,
     /// Tests that had started and not reported when it stopped.
@@ -483,6 +488,14 @@ impl TestResults {
         self.activated
             .as_ref()
             .is_none_or(|pairs| pairs.contains(&(test.to_string(), id)))
+    }
+
+    /// Whether mutant `id` was stopped in an endless loop in one of `tests`,
+    /// and in no test that fails without it too.
+    fn endless<'t>(&self, tests: impl IntoIterator<Item = &'t String>, id: usize) -> bool {
+        tests
+            .into_iter()
+            .any(|t| self.endless.contains(&(t.clone(), id)) && !self.polluted.contains(t))
     }
 }
 
@@ -511,7 +524,7 @@ fn solo_outcome(
     failing: &BTreeSet<String>,
     planned: Option<(&BTreeSet<String>, usize)>,
 ) -> Verdict {
-    if *status == TestRun::TimedOut {
+    if ran_too_long(*status, results, planned) {
         return Verdict::Decided(Outcome::Timeout, Vec::new());
     }
     let failed: Vec<&String> = results
@@ -539,6 +552,15 @@ fn solo_outcome(
         return Verdict::Fresh;
     }
     Verdict::Decided(Outcome::Survived, Vec::new())
+}
+
+/// The run went past its time limit, or the mutant was stopped in an endless loop.
+fn ran_too_long(
+    status: TestRun,
+    results: &TestResults,
+    planned: Option<(&BTreeSet<String>, usize)>,
+) -> bool {
+    status == TestRun::TimedOut || planned.is_some_and(|(tests, id)| results.endless(tests, id))
 }
 
 /// The run said its host crashed, or no test reported. A failed run with
@@ -2302,9 +2324,9 @@ fn resolve(
     let mut found = Resolved::default();
     for &id in &pack.mutants {
         match pack_verdict(&reach.by_mutant[&id], id, results) {
-            PackVerdict::Killed(real) => {
-                outcomes.insert(id, Outcome::Killed);
-                killers.insert(id, real);
+            PackVerdict::Decided(outcome, killed_by) => {
+                outcomes.insert(id, outcome);
+                killers.insert(id, killed_by);
             }
             PackVerdict::Fresh => found.fresh.push(id),
             PackVerdict::CutShort(ran) => found.cut_short.push((id, ran)),
@@ -2317,8 +2339,8 @@ fn resolve(
 
 /// What a pack's run says about one of its mutants.
 enum PackVerdict {
-    /// Killed, by these tests.
-    Killed(Vec<String>),
+    /// The outcome, and the tests that killed it.
+    Decided(Outcome, Vec<String>),
     /// Only a fresh process can tell.
     Fresh,
     /// The run stopped before these tests' mutant was done: they did run.
@@ -2328,6 +2350,9 @@ enum PackVerdict {
 }
 
 fn pack_verdict(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> PackVerdict {
+    if results.endless(tests, id) {
+        return PackVerdict::Decided(Outcome::Timeout, Vec::new());
+    }
     // A failing test kills the mutant whatever the others do, so a run
     // may skip a killed mutant's other tests.
     let failed: Vec<&String> = tests
@@ -2340,7 +2365,7 @@ fn pack_verdict(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> P
         .map(|t| t.to_string())
         .collect();
     if !real.is_empty() {
-        return PackVerdict::Killed(real);
+        return PackVerdict::Decided(Outcome::Killed, real);
     }
     if !failed.is_empty() {
         return PackVerdict::Fresh;
@@ -2592,6 +2617,48 @@ mod tests {
         assert_eq!(
             solo_outcome(&(TestRun::Passed, inert), &none, Some((&planned, 7))),
             Verdict::Decided(Outcome::Survived, vec![])
+        );
+    }
+
+    #[test]
+    fn a_mutant_stopped_in_a_loop_is_a_timeout_whatever_its_test_reported() {
+        let reach = reach(&[(0, &["A"]), (1, &["B"]), (2, &["C"])]);
+        let (packs, _) = pack(&[0, 1, 2], &reach, 100);
+        // A caught what stopped it and passed; C fails without its mutant too.
+        let mut results = TestResults::of(
+            [("A", true), ("B", false), ("C", false)]
+                .map(|(t, p)| (t.to_string(), p))
+                .into(),
+        );
+        results.endless = [("A", 0), ("B", 1), ("C", 2)]
+            .map(|(t, id)| (t.to_string(), id))
+            .into();
+        results.polluted.insert("C".into());
+        results.activated = Some(results.endless.clone());
+        let solo: SoloRun = (TestRun::Failed, results.clone());
+        let mut outcomes = HashMap::new();
+        let mut killers = HashMap::new();
+        let found = resolve(
+            &packs[0],
+            &reach,
+            &Some(results),
+            &mut outcomes,
+            &mut killers,
+        );
+        assert_eq!(
+            outcomes,
+            [(0, Outcome::Timeout), (1, Outcome::Timeout)].into()
+        );
+        assert_eq!(found.fresh, [2]);
+        let (a, c) = (set(&["A"]), set(&["C"]));
+        let none = BTreeSet::new();
+        assert_eq!(
+            solo_outcome(&solo, &none, Some((&a, 0))),
+            Verdict::Decided(Outcome::Timeout, vec![])
+        );
+        assert_ne!(
+            solo_outcome(&solo, &none, Some((&c, 2))),
+            Verdict::Decided(Outcome::Timeout, vec![])
         );
     }
 

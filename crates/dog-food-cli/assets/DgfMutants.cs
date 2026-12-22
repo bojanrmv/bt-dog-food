@@ -13,13 +13,14 @@
 //               comes first, for every test after it; then the test it ran
 //               in and the kind ("cctor" or "lazy") follow the id
 //   In a planned run, the switch also notes each planned mutant that took
-//               effect in its test ("activated"): see Activated below
+//               effect in its test ("activated"): see Activated below; and it stops
+//               a mutant reached more often than its limit ("endless"): see Stop
 //   The test worker keeps running between test runs: it writes what each run
 //               and each test needs into the arrays, so a switch reads one number
 //   DGF_CONTROL a file dog-food's worker for Microsoft.Testing.Platform maps
 //               (it runs one test at a time): four bytes that change with each
 //               run, the text's length, then "test\nmutant id\nreach folder\nactivated file\nplan";
-//               with a plan ("*" for none, else a file of "test<TAB>mutant id" lines) a set of tests
+//               with a plan ("*" for none, else a file of "test<TAB>mutant id:limit" lines) a set of tests
 //               runs in one request, and xUnit v3 says which of them is running
 // </auto-generated>
 #nullable disable
@@ -39,18 +40,22 @@ namespace DogFood.Mutation
         private static int controlRun = -1;
         private static string controlTest = "";
         private static int controlMutant = -1;
+        private static int controlLimit = int.MaxValue;
         private static string controlReach;
         private static string controlActivated;
         private static string controlPlanned;
         private static System.Collections.Generic.Dictionary<string, int> controlPlan;
+        private static System.Collections.Generic.Dictionary<string, int> controlLimits;
         private static System.Collections.Generic.HashSet<int> controlIds;
 
         /// The test worker's numbers: 0 while switches only ask which mutant is on (1 in a run that
-        /// records reach), the mutant on now (-1: none), and the last mutant that took effect.
+        /// records reach), the mutant on now (-1: none), and the last mutant that took effect; then,
+        /// away from the numbers every thread reads, how often the mutant on now was reached, and its limit.
         private static readonly int[] Signal = System.AppDomain.CurrentDomain.GetData("DgfSignal") as int[];
         /// Its objects: the plan (test to mutant), the plan's mutants, the reach folder, the running
-        /// test, the mutants reached while no test is known, and the planned pairs that took effect.
-        private static readonly object[] State = System.AppDomain.CurrentDomain.GetData("DgfState") as object[] ?? new object[6];
+        /// test, the mutants reached while no test is known, the planned pairs that took effect, each
+        /// test's limit, and what to tell about a mutant that was stopped.
+        private static readonly object[] State = System.AppDomain.CurrentDomain.GetData("DgfState") as object[] ?? new object[8];
         /// Whether the worker's numbers say it all: it knows the running test, which NUnit alone does for its own.
         private static readonly bool Direct = Signal != null && Control == null && NUnitTest == null;
 
@@ -69,7 +74,30 @@ namespace DogFood.Mutation
             {
                 Signal[2] = id;
             }
+            if (unchecked(++Signal[32]) > Signal[33])
+            {
+                Stop(State[3] as string ?? "", id);
+            }
             return true;
+        }
+
+        /// The mutant was reached far more often than its test reaches it without
+        /// mutants: it is in a loop that never ends. dog-food hears of it first, whatever
+        /// becomes of the exception; a loop that catches it runs into the next one.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void Stop(string test, int id)
+        {
+            var line = test + "\t" + id + "\tendless";
+            var tell = State[7] as System.Action<string>;
+            if (tell != null)
+            {
+                tell(line);
+            }
+            else
+            {
+                WriteActivated(controlActivated, line);
+            }
+            throw new System.InvalidOperationException("dog-food stopped a loop that this mutant made endless");
         }
 
         private static bool IsByName(int id)
@@ -113,6 +141,10 @@ namespace DogFood.Mutation
         private static int activatedId;
         [System.ThreadStatic]
         private static object activatedRun;
+        [System.ThreadStatic]
+        private static int activatedHits;
+        [System.ThreadStatic]
+        private static int activatedLimit;
 
         /// Notes that the planned mutant `id` took effect in `test`, once per
         /// run: a planned test whose mutant never did ran the original code
@@ -123,6 +155,10 @@ namespace DogFood.Mutation
         {
             if (NotedLast(test, id, Control == null ? State[5] : controlActivated))
             {
+                if (unchecked(++activatedHits) > activatedLimit)
+                {
+                    Stop(test, id);
+                }
                 return;
             }
             var pair = test + "\t" + id;
@@ -160,7 +196,21 @@ namespace DogFood.Mutation
             activatedTest = test;
             activatedId = id;
             activatedRun = run;
+            activatedHits = 0;
+            activatedLimit = LimitOf(test);
             return false;
+        }
+
+        /// How often the running test may reach its mutant.
+        private static int LimitOf(string test)
+        {
+            if (Control != null && controlPlanned == null)
+            {
+                return controlLimit;
+            }
+            var limits = Control != null ? controlLimits : State[6] as System.Collections.Generic.Dictionary<string, int>;
+            int limit;
+            return limits != null && limits.TryGetValue(test, out limit) ? limit : int.MaxValue;
         }
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ActivatedWritten =
@@ -297,7 +347,7 @@ namespace DogFood.Mutation
                 Control.ReadArray(8, bytes, 0, length);
                 var parts = System.Text.Encoding.UTF8.GetString(bytes).Split('\n');
                 controlTest = parts[0];
-                controlMutant = int.TryParse(Part(parts, 1) ?? "", out var mutant) ? mutant : -1;
+                controlMutant = ReadPlanned(Part(parts, 1) ?? "", out controlLimit);
                 controlReach = Part(parts, 2);
                 controlActivated = Part(parts, 3);
                 controlPlanned = Part(parts, 4);
@@ -308,7 +358,8 @@ namespace DogFood.Mutation
 
         private static void ReadControlPlan()
         {
-            controlPlan = controlPlanned != null && controlPlanned != "*" ? ReadPlanFile(controlPlanned) : null;
+            controlLimits = new System.Collections.Generic.Dictionary<string, int>();
+            controlPlan = controlPlanned != null && controlPlanned != "*" ? ReadPlanFile(controlPlanned, controlLimits) : null;
             controlIds = controlPlan == null ? null : new System.Collections.Generic.HashSet<int>(controlPlan.Values);
         }
 
@@ -467,7 +518,9 @@ namespace DogFood.Mutation
         /// Hits per test and mutant in a run that records reach: the stack
         /// is read on the first hit and then at 2, 4, 8 ... 1024, so a site
         /// reached from ordinary code first and from a static constructor
-        /// later in the same test is still found, at a bounded cost.
+        /// later in the same test is still found, at a bounded cost. From 8192
+        /// on, every doubling is written down: a mutant reached far more often
+        /// than that is in an endless loop.
         private sealed class TestHits
         {
             public string Test;
@@ -481,15 +534,15 @@ namespace DogFood.Mutation
             public readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> Checks =
                 new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
 
-            /// Counts a hit of `id`, and says whether to read the stack at it.
-            public bool WalksNow(int id)
+            /// Counts a hit of `id`: which one it is, zero past the highest count.
+            public int Hit(int id)
             {
                 int[] count;
                 if (!Count.TryGetValue(id, out count))
                 {
                     count = Count.GetOrAdd(id, _ => new int[1]);
                 }
-                return count[0] <= 1024 && WalksAt(System.Threading.Interlocked.Increment(ref count[0]));
+                return count[0] < 1 << 30 ? System.Threading.Interlocked.Increment(ref count[0]) : 0;
             }
 
             /// Whether `id` has not been written with `kind` yet.
@@ -524,8 +577,15 @@ namespace DogFood.Mutation
         private static void Record(string folder, string test, int id)
         {
             var of = HitsOf(test);
-            if (!of.WalksNow(id))
+            var hit = of.Hit(id);
+            // Neither is due at most hits: only powers of two.
+            if ((hit & (hit - 1)) != 0 || hit == 0)
             {
+                return;
+            }
+            if (hit > 1024)
+            {
+                NoteHits(folder, test, id, hit);
                 return;
             }
             var kind = RunsOnceKind();
@@ -539,10 +599,14 @@ namespace DogFood.Mutation
             }
         }
 
-        /// The stack is read at hits 1, 2, 4, ... 1024 of a test and mutant.
-        private static bool WalksAt(int hits)
+        private static readonly string HitsName = "hits-" + System.Guid.NewGuid().ToString("N") + ".txt";
+
+        private static void NoteHits(string folder, string test, int id, int hits)
         {
-            return hits <= 1024 && (hits & (hits - 1)) == 0;
+            if (hits >= 8192)
+            {
+                Append(folder, HitsName, test + "\t" + id + "\t" + hits + "\n");
+            }
         }
 
         /// Reached in code that runs once for every test after it: outside
@@ -642,7 +706,19 @@ namespace DogFood.Mutation
             return int.TryParse(System.Environment.GetEnvironmentVariable("DGF_MUTANT"), out id) ? id : -1;
         }
 
-        private static System.Collections.Generic.Dictionary<string, int> ReadPlanFile(string path)
+        /// "mutant id:limit", or only the id: -1 for none.
+        private static int ReadPlanned(string text, out int limit)
+        {
+            var parts = text.Split(':');
+            int id;
+            if (parts.Length < 2 || !int.TryParse(parts[1], out limit))
+            {
+                limit = int.MaxValue;
+            }
+            return int.TryParse(parts[0], out id) ? id : -1;
+        }
+
+        private static System.Collections.Generic.Dictionary<string, int> ReadPlanFile(string path, System.Collections.Generic.Dictionary<string, int> limits)
         {
             if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path))
             {
@@ -652,10 +728,12 @@ namespace DogFood.Mutation
             foreach (var line in System.IO.File.ReadAllLines(path))
             {
                 var tab = line.LastIndexOf('\t');
-                int id;
-                if (tab > 0 && int.TryParse(line.Substring(tab + 1), out id))
+                int limit;
+                var id = tab > 0 ? ReadPlanned(line.Substring(tab + 1), out limit) : ReadPlanned("", out limit);
+                if (id >= 0)
                 {
                     plan[line.Substring(0, tab)] = id;
+                    limits[line.Substring(0, tab)] = limit;
                 }
             }
             return plan;

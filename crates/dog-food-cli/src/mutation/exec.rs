@@ -1,6 +1,7 @@
 //! Running test commands with a time limit, and reading compiler errors.
 
 use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -430,11 +431,6 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// Every line of every file in `folder`.
-pub fn lines_in(folder: &Path) -> Vec<String> {
-    lines_of(folder, "")
-}
-
 /// The lines of each file in `folder` whose name starts with `prefix`.
 pub fn files_of(folder: &Path, prefix: &str) -> Vec<Vec<String>> {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -471,13 +467,80 @@ pub fn lines_of(folder: &Path, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// Writes a plan: one "test<TAB>mutant" line per test.
-pub fn write_plan(path: &Path, plan: &[(String, usize)]) -> Result<(), String> {
+/// Writes a plan: one "test<TAB>mutant:limit" line per test, with how often
+/// the test may reach the mutant.
+pub fn write_plan(path: &Path, plan: &[(String, usize)], hits: &Hits) -> Result<(), String> {
     let text: String = plan
         .iter()
-        .map(|(test, id)| format!("{test}\t{id}\n"))
+        .map(|(test, id)| format!("{test}\t{id}:{}\n", hits.limit(test, *id)))
         .collect();
     std::fs::write(path, text).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// How often tests reach mutants in the run without mutants, where that is
+/// often: what the switches wrote at 8192 hits and at every doubling after.
+#[derive(Debug, Default, Clone)]
+pub struct Hits(HashMap<(String, usize), u64>);
+
+/// A test that reaches its mutant this many times as often as without mutants
+/// is in an endless loop. (Twice that at most: the counts are the last doubling.)
+const ENDLESS_FACTOR: u64 = 100;
+
+/// Fewer hits than this are never an endless loop: they take milliseconds.
+const ENDLESS_LEAST: u64 = 1_000_000;
+
+impl Hits {
+    /// Reads the "test<TAB>mutant<TAB>hits" lines in the reach `folder`.
+    pub fn read(folder: &Path) -> Hits {
+        let mut hits = Hits::default();
+        for line in lines_of(folder, "hits-") {
+            let mut parts = line.rsplitn(3, '\t');
+            let count: Option<u64> = parts.next().and_then(|n| n.trim().parse().ok());
+            let id = parts.next().and_then(|n| n.parse().ok());
+            if let (Some(count), Some(id), Some(test)) = (count, id, parts.next()) {
+                let most = hits.0.entry((test.to_string(), id)).or_default();
+                *most = count.max(*most);
+            }
+        }
+        hits
+    }
+
+    /// How often `test` may reach mutant `id` before it counts as endless.
+    /// Hits seen outside any test may be this one's: some adapters say late
+    /// that a test started.
+    fn limit(&self, test: &str, id: usize) -> u64 {
+        let of = |test: &str| self.0.get(&(test.to_string(), id)).copied().unwrap_or(0);
+        (of(test).max(of("")) * 2 * ENDLESS_FACTOR)
+            .max(ENDLESS_LEAST)
+            .min(i32::MAX as u64)
+    }
+}
+
+/// What the switches said about planned mutants, as (test, mutant) pairs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Noted {
+    /// The mutant took effect in the test.
+    pub activated: BTreeSet<(String, usize)>,
+    /// The test reached it more often than its limit, and was stopped.
+    pub endless: BTreeSet<(String, usize)>,
+}
+
+impl Noted {
+    /// Reads "test<TAB>mutant" lines, with "<TAB>endless" after a stopped one.
+    pub fn read(text: &str) -> Noted {
+        let mut noted = Noted::default();
+        for line in text.lines() {
+            let line = line.trim_end();
+            let (pair, into) = match line.strip_suffix("\tendless") {
+                Some(pair) => (pair, &mut noted.endless),
+                None => (line, &mut noted.activated),
+            };
+            if let Some((test, id)) = pair.rsplit_once('\t') {
+                into.extend(id.parse().ok().map(|id| (test.to_string(), id)));
+            }
+        }
+        noted
+    }
 }
 
 /// What compiler errors say about the mutants.
@@ -734,6 +797,40 @@ pub fn error_location(line: &str) -> Option<(PathBuf, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_may_reach_a_mutant_a_hundred_times_as_often_as_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = "often|1|8192~often|1|16384~|2|65536~"
+            .replace('|', "\t")
+            .replace('~', "\n");
+        std::fs::write(dir.path().join("hits-a.txt"), lines).unwrap();
+        std::fs::write(dir.path().join("reach-a.txt"), "often|1").unwrap();
+        let hits = Hits::read(dir.path());
+        assert_eq!(hits.limit("often", 1), 16384 * 200);
+        assert_eq!(hits.limit("often", 2), 65536 * 200, "seen outside any test");
+        assert_eq!(
+            hits.limit("other", 1),
+            1_000_000,
+            "too few hits to be noted"
+        );
+        let all_day = Hits([(("often".to_string(), 1), 1 << 30)].into());
+        assert_eq!(all_day.limit("often", 1), i32::MAX as u64, "never stopped");
+    }
+
+    #[test]
+    fn a_stopped_mutant_is_told_from_one_that_took_effect() {
+        let noted = Noted::read(
+            &"A|7~A|7|endless~B (x|y)|8~"
+                .replace('|', "\t")
+                .replace('~', "\n"),
+        );
+        assert_eq!(noted.endless, [("A".to_string(), 7)].into());
+        assert_eq!(
+            noted.activated,
+            [("A".to_string(), 7), ("B (x\ty)".to_string(), 8)].into()
+        );
+    }
 
     #[test]
     fn errors_with_paths_relative_to_the_project_find_their_mutants() {
