@@ -44,6 +44,9 @@ pub struct Can {
     pub repeat: bool,
     /// Load a test file several times in one run, each in a process of its own.
     pub copy: bool,
+    /// Test files share processes, and the modules loaded in them, unless a
+    /// run asks for one each.
+    pub shares: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,10 +65,15 @@ fn parse(line: &str) -> Option<Line> {
     if let Some(rest) = line.strip_prefix(MARK) {
         let (word, text) = rest.split_once('\t').unwrap_or((rest, ""));
         return match word {
-            "init" => Some(Line::Init(Can {
-                repeat: text.starts_with('1'),
-                copy: text.trim_end().ends_with("\t1"),
-            })),
+            "init" => {
+                let mut flags = text.trim_end().split('\t').map(|flag| flag == "1");
+                let mut next = || flags.next().unwrap_or_default();
+                Some(Line::Init(Can {
+                    repeat: next(),
+                    copy: next(),
+                    shares: next(),
+                }))
+            }
             "done" => Some(Line::Done(text.trim() == "1")),
             "refused" => Some(Line::Refused(text.trim().to_string())),
             _ => None,
@@ -101,6 +109,8 @@ pub struct WarmRun<'a> {
     pub env: &'a [(&'a str, String)],
     /// Whether it runs with dgf's own runner.
     pub own: bool,
+    /// Whether each load of a test file gets a process of its own.
+    pub alone: bool,
     pub report: &'a Path,
     pub log: &'a Path,
     /// Its output folder.
@@ -236,6 +246,7 @@ impl Warm {
             "report": run.report,
             "log": run.log,
             "own": run.own,
+            "alone": run.alone,
         });
         let input = self.input.as_mut().ok_or("its input is closed")?;
         writeln!(input, "{request}")
@@ -444,10 +455,17 @@ mod tests {
 
     #[test]
     fn the_servers_lines_are_told_from_the_runners_output() {
-        let init = |repeat, copy| Some(Line::Init(Can { repeat, copy }));
-        assert_eq!(parse("\u{1}dgf\tinit"), init(false, false));
-        assert_eq!(parse("\u{1}dgf\tinit\t1\t0"), init(true, false));
-        assert_eq!(parse("\u{1}dgf\tinit\t1\t1"), init(true, true));
+        let init = |repeat, copy, shares| {
+            Some(Line::Init(Can {
+                repeat,
+                copy,
+                shares,
+            }))
+        };
+        assert_eq!(parse("\u{1}dgf\tinit"), init(false, false, false));
+        assert_eq!(parse("\u{1}dgf\tinit\t1\t0\t0"), init(true, false, false));
+        assert_eq!(parse("\u{1}dgf\tinit\t1\t1\t0"), init(true, true, false));
+        assert_eq!(parse("\u{1}dgf\tinit\t1\t1\t1\r"), init(true, true, true));
         assert_eq!(parse("\u{1}dgf\tdone\t1"), Some(Line::Done(true)));
         assert_eq!(parse("\u{1}dgf\tdone\t0"), Some(Line::Done(false)));
         assert_eq!(
@@ -616,6 +634,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                 files: &[],
                 env: &[],
                 own: false,
+                alone: false,
                 report: &report,
                 log: &log,
                 folder: self.folder.path(),
@@ -645,6 +664,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                     files: &files,
                     env: &[("WANTED", wanted.to_string())],
                     own: false,
+                    alone: false,
                     report: &report,
                     log: &log,
                     folder: self.folder.path(),

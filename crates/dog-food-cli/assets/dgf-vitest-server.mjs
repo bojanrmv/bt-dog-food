@@ -3,8 +3,9 @@
 // files on request, so that a run does not pay for a new `ng test` build.
 //
 // stdin: one JSON line per run, {"files": [...], "report": path, "log": path,
-// "own": whether it runs with dgf's own runner}; a file given more than once
-// is loaded that often.
+// "own": whether it runs with dgf's own runner, "alone": whether each load of
+// a file needs a process of its own}; a file given more than once is loaded
+// that often.
 // it ends when stdin closes, so it never outlives dgf.
 // stdout: lines starting with \x01dgf, the rest is the runner's own output.
 import { existsSync, writeFileSync } from 'node:fs';
@@ -135,14 +136,15 @@ function canRepeat({ version, projects }) {
   );
 }
 
-// Whether each load of a test file gets a process or a context of its own, so
-// one run can load a file several times.
+const shared = (options) => options?.isolate === false;
+
+// Whether each load of a test file can get a process or a context of its own,
+// so one run can load a file several times: it has one, or a run can ask for it.
 function isolates({ projects }) {
-  const shared = (options) => options?.isolate === false;
-  return (
-    projects?.length === 1 &&
-    projects.every(({ config }) => !shared(config) && !Object.values(config?.poolOptions ?? {}).some(shared))
-  );
+  const [project, ...others] = projects ?? [];
+  const { poolOptions = {}, pool } = project?.config ?? {};
+  const can = !shared(project?.config) || ['forks', 'threads'].includes(pool);
+  return others.length === 0 && can && !Object.values(poolOptions).some(shared);
 }
 
 export default class DgfServer {
@@ -159,7 +161,8 @@ export default class DgfServer {
     if (jobs > 0) vitest.config.maxWorkers = jobs;
     this.narrowed = await narrow(vitest, JSON.parse(process.env.DGF_MUTATED || '[]')).catch(() => undefined);
     this.repeats = canRepeat(vitest);
-    say('init', ...[this.repeats, this.repeats && isolates(vitest)].map(Number));
+    this.shares = vitest.projects?.some(({ config }) => shared(config)) ?? false;
+    say('init', ...[this.repeats, this.repeats && isolates(vitest), this.shares].map(Number));
   }
 
   onTestRunEnd(modules, errors, reason) {
@@ -177,14 +180,19 @@ export default class DgfServer {
     }
   }
 
+  configure(own, alone) {
+    for (const { config } of this.vitest.projects) {
+      config.runner = own ? process.env.DGF_RUNNER : undefined;
+      if (this.shares) config.isolate = Boolean(alone);
+    }
+  }
+
   async serve() {
     const known = await this.vitest.globTestSpecifications();
     const specs = known.map((spec) => ({ spec, file: forward(spec.moduleId) }));
     for await (const line of createInterface({ input: process.stdin })) {
-      const { files, report, log, own } = JSON.parse(line);
-      if (this.repeats) {
-        for (const project of this.vitest.projects) project.config.runner = own ? process.env.DGF_RUNNER : undefined;
-      }
+      const { files, report, log, own, alone } = JSON.parse(line);
+      if (this.repeats) this.configure(own, alone);
       this.report = report;
       this.log = log;
       const wanted = files.map((file) => `/${forward(file)}`);

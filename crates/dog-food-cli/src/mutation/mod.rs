@@ -798,6 +798,12 @@ pub trait Engine: Sync {
         false
     }
 
+    /// Whether, besides, every test file loads its modules itself in any run, so
+    /// that the run without mutants told all the files that load a mutant.
+    fn loads_apart(&self) -> bool {
+        false
+    }
+
     /// Loads test files in one run, each load in a process of its own with its
     /// mutant on from the start; what came of them, however the run ended.
     fn load_alone(

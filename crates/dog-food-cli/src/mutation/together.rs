@@ -190,7 +190,7 @@ pub fn modules(
     result: &mut RunResult,
     killers: &mut HashMap<usize, Vec<String>>,
 ) -> Result<BTreeSet<usize>, String> {
-    if options.no_mix || !engine.confirms_together() {
+    if options.no_mix || !engine.loads_apart() {
         return Ok(BTreeSet::new());
     }
     let runner = Runner::new(engine, reach, options)?;
