@@ -17,7 +17,7 @@ use serde::Deserialize;
 use super::attempts::Attempts;
 use super::exec::{self, error_location, fresh_folder, lines_of, write_plan, Located};
 use super::sandbox::FileMutants;
-use super::together::{self, Loads};
+use super::together::Loads;
 use super::types::{self, TypeCheck};
 use super::warm::{self, Started, Warm, WarmRun};
 use super::{
@@ -1232,19 +1232,13 @@ impl Engine for NodeTests {
         self.repeats_tests() && self.copies.load(Ordering::Relaxed)
     }
 
-    fn confirm(
+    fn load_alone(
         &self,
-        mutants: &[usize],
-        reach: &Reach,
+        loads: &[(String, usize)],
         limit: Duration,
         tag: &str,
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<Loads, String> {
         let folder = fresh_folder(&self.sandbox, tag)?;
-        let files: HashMap<usize, Vec<String>> = mutants
-            .iter()
-            .map(|id| (*id, self.files_for(&reach.by_mutant[id], reach)))
-            .collect();
-        let loads = together::plan(mutants, &files);
         let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
         // Each load takes a line of the plan, by making its folder in `taken`.
         let lines: String = loads
@@ -1259,13 +1253,14 @@ impl Engine for NodeTests {
             ("DGF_ALONE_TAKEN", path("taken")),
             ("DGF_ALONE_SAID", path("said.txt")),
         ];
-        let copies: Vec<String> = loads.into_iter().map(|(file, _)| file).collect();
+        let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();
         self.run(&copies, &env, limit, &folder)?;
         let said = std::fs::read_to_string(path("said.txt")).unwrap_or_default();
-        let said = Loads::read(&said);
-        let survived =
-            |id: &usize| said.survived(*id, &reach.by_mutant[id], &files[id], &reach.failing);
-        Ok(mutants.iter().copied().filter(survived).collect())
+        Ok(Loads::read(&said))
+    }
+
+    fn files_noticing(&self, mutant: usize, reach: &Reach) -> Vec<String> {
+        self.solo_files(mutant, reach)
     }
 
     /// Vitest and Jest strip types without checking them, but Angular's

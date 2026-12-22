@@ -793,21 +793,25 @@ pub trait Engine: Sync {
     }
 
     /// Whether one run can hold several mutants' runs alone, each in a process
-    /// of its own ([`Engine::confirm`]).
+    /// of its own ([`Engine::load_alone`]).
     fn confirms_together(&self) -> bool {
         false
     }
 
-    /// Runs `mutants` in one run, each alone in processes of its own; the ones
-    /// all of whose tests passed. The others need a run alone to tell.
-    fn confirm(
+    /// Loads test files in one run, each load in a process of its own with its
+    /// mutant on from the start; what came of them, however the run ended.
+    fn load_alone(
         &self,
-        _mutants: &[usize],
-        _reach: &Reach,
+        _loads: &[(String, usize)],
         _limit: Duration,
         _tag: &str,
-    ) -> Result<Vec<usize>, String> {
-        Ok(Vec::new())
+    ) -> Result<together::Loads, String> {
+        Ok(together::Loads::default())
+    }
+
+    /// The test files that can notice `mutant`; none when they are not known.
+    fn files_noticing(&self, _mutant: usize, _reach: &Reach) -> Vec<String> {
+        Vec::new()
     }
     /// Why the run tagged `tag` ended without reporting its tests, from its
     /// output.
@@ -1932,6 +1936,9 @@ fn test_mutants(
     };
     let confirmed = together::confirm(engine, &survivors, reach, options, result)?;
     solo.retain(|id| !confirmed.contains(id));
+    let left: Vec<usize> = solo.iter().copied().collect();
+    let decided = together::modules(engine, &left, reach, options, result, &mut killers)?;
+    solo.retain(|id| !decided.contains(id));
     fresh.extend(solo.iter().filter(|id| engine.keeps_state(**id)));
     let runner = Runner::new(engine, reach, options)?;
     // Solo runs in warm processes first; what they cannot be trusted on
