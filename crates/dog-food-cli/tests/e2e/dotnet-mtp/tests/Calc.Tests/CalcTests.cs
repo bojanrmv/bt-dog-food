@@ -6,6 +6,9 @@ namespace Calc.Tests;
 public class CalcTests
 {
     [TestMethod]
+    public void The_first_weight_is_three() => Assert.AreEqual(3, Calc.Weight(0));
+
+    [TestMethod]
     public void Adds() => Assert.AreEqual(5, Calc.Add(2, 3));
 
     [TestMethod]

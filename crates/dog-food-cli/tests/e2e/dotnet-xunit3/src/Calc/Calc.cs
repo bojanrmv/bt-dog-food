@@ -62,4 +62,8 @@ public static class Calc
     public static int Half(int x) => x / 2;
 
     public static int Later(int x) => x - 1;
+
+    private static readonly int[] Weights = { 2 + 1, 5 + 1 };
+
+    public static int Weight(int i) => Weights[i];
 }

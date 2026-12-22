@@ -52,4 +52,8 @@ public static class Calc
         var y = Doubled(x);
         return y >= 0 ? y + 1 : 0;
     }
+
+    private static readonly int[] Weights = { 2 + 1, 5 + 1 };
+
+    public static int Weight(int i) => Weights[i];
 }

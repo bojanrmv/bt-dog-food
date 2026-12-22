@@ -199,18 +199,7 @@ impl Dotnet {
         let ran: Vec<Result<ProjectRun, String>> = if parallel {
             runs.par_iter().enumerate().map(one).collect()
         } else {
-            let last = runs.len().saturating_sub(1);
-            let told = |run: (usize, &(&Project, Option<String>))| {
-                let more = run.0 < last;
-                let ran = one(run);
-                if let (true, Ask::Plan(_, _, Some(heard)), Ok(((_, results), ..))) =
-                    (more, ask, &ran)
-                {
-                    heard(results.clone().into_test_results(), Quiet::default());
-                }
-                ran
-            };
-            runs.iter().enumerate().map(told).collect()
+            in_turn(runs, ask, one)
         };
         let mut status = TestRun::Passed;
         let mut results = Results::default();
@@ -1136,7 +1125,9 @@ impl Engine for Dotnet {
             // at the first failing test.
             let ordered = fresh_order(mutant, reach);
             let all: BTreeSet<String> = ordered.values().flatten().cloned().collect();
-            let runs = self.seeing(mutant, self.runs_for(Some(&all), reach));
+            let mut runs = self.seeing(mutant, self.runs_for(Some(&all), reach));
+            let likeliest = ran_in(mutant, reach);
+            runs.sort_by_key(|(project, _)| !likeliest.contains(project.assembly.as_str()));
             let (status, results) =
                 self.run(&runs, Ask::Fresh(mutant, &ordered), limit, &folder, false)?;
             return Ok((status, results.into_test_results()));
@@ -1427,6 +1418,43 @@ enum Ask<'a> {
     /// tests to run, by test project, in order; a worker stops at the first
     /// failure.
     Fresh(usize, &'a HashMap<String, Vec<String>>),
+}
+
+/// Runs one test project after the other. A plan's results are told as they
+/// come; a fresh run is over once a test failed, whatever projects are left.
+fn in_turn<'a>(
+    runs: &'a [(&'a Project, Option<String>)],
+    ask: Ask,
+    one: impl Fn((usize, &'a (&'a Project, Option<String>))) -> Result<ProjectRun, String>,
+) -> Vec<Result<ProjectRun, String>> {
+    let mut done = Vec::new();
+    for run in runs.iter().enumerate() {
+        let more = run.0 + 1 < runs.len();
+        let ran = one(run);
+        let over = match (ask, &ran) {
+            (Ask::Plan(_, _, Some(heard)), Ok(((_, results), ..))) if more => {
+                heard(results.clone().into_test_results(), Quiet::default());
+                false
+            }
+            (Ask::Fresh(..), Ok(((status, _), ..))) => *status == TestRun::Failed,
+            _ => false,
+        };
+        done.push(ran);
+        if over {
+            break;
+        }
+    }
+    done
+}
+
+/// The assemblies of the tests that ran `mutant`, code that runs once included.
+fn ran_in(mutant: usize, reach: &Reach) -> BTreeSet<&str> {
+    [reach.by_mutant.get(&mutant), reach.outside_in.get(&mutant)]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|test| reach.home.get(test).map(String::as_str))
+        .collect()
 }
 
 /// Mutant → the name of the project file (and so, as a rule, the assembly)
@@ -2628,6 +2656,41 @@ mod tests {
         // Not reached outside any test: only the tests that reach it.
         reach.outside.remove(&4);
         assert_eq!(fresh_order(4, &reach)["Ns.Tests"], ["Ns.B.one"]);
+    }
+
+    #[test]
+    fn a_mutant_ran_in_the_projects_of_its_tests_and_of_the_tests_its_static_ran_in() {
+        let mut reach = Reach::default();
+        for (test, home) in [("A.one", "A"), ("B.one", "B"), ("C.one", "C")] {
+            reach.home.insert(test.into(), home.into());
+        }
+        reach.by_mutant.insert(4, BTreeSet::from(["B.one".into()]));
+        reach.outside_in.insert(4, BTreeSet::from(["C.one".into()]));
+        assert_eq!(ran_in(4, &reach), BTreeSet::from(["B", "C"]));
+        assert!(ran_in(5, &reach).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_run_is_over_at_the_first_project_with_a_failing_test() {
+        let project = |name: &str| Project {
+            path: PathBuf::from(format!("{name}.csproj")),
+            assembly: name.into(),
+            filter: None,
+        };
+        let projects = [project("A"), project("B"), project("C")];
+        let runs: Vec<(&Project, Option<String>)> = projects.iter().map(|p| (p, None)).collect();
+        let one = |(index, _): (usize, &(&Project, Option<String>))| {
+            let status = if index == 1 {
+                TestRun::Failed
+            } else {
+                TestRun::Passed
+            };
+            Ok(((status, Results::default()), String::new(), Duration::ZERO))
+        };
+        let (tests, hits) = (HashMap::new(), exec::Hits::default());
+        assert_eq!(in_turn(&runs, Ask::Fresh(1, &tests), one).len(), 2);
+        let plan = HashMap::new();
+        assert_eq!(in_turn(&runs, Ask::Plan(&plan, &hits, None), one).len(), 3);
     }
 
     #[test]

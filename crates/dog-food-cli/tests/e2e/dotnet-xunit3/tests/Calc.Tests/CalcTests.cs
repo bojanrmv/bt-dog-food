@@ -6,6 +6,9 @@ namespace Calc.Tests;
 public class CalcTests
 {
     [Fact]
+    public void The_first_weight_is_three() => Assert.Equal(3, Calc.Weight(0));
+
+    [Fact]
     [Trait("Category", "Quick")]
     public void Adds() => Assert.Equal(5, Calc.Add(2, 3));
 

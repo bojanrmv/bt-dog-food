@@ -143,7 +143,7 @@ fn compile_switched(fixture: &str, framework: &str) {
     );
     write(
         "Dgf.cs",
-        "public static class Dgf {\n    public static bool Is(int id) => System.Environment.GetEnvironmentVariable(\"DGF\") == id.ToString();\n    public static bool Probing => false;\n    public static bool Check(bool o, int a, bool x) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y, int c, bool z) => o;\n}\n",
+        "public static class Dgf {\n    public static bool Is(int id) => System.Environment.GetEnvironmentVariable(\"DGF\") == id.ToString();\n    public static bool Probing => false;\n    public static bool Check(bool o, int a, bool x) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y) => o;\n    public static bool Check(bool o, int a, bool x, int b, bool y, int c, bool z) => o;\n    public static int Among(int a, int b) => a;\n    public sealed class Held<T> { public readonly T Value; public Held(T value) { Value = value; } }\n}\n",
     );
     write(fixture, &switched);
     let output = Command::new("dotnet")
@@ -174,6 +174,11 @@ fn mutation_runs_on_a_testing_platform_app() {
     assert_eq!(code, 0, "{report}");
     assert_eq!(outcome(&report, "Calc.Add", 9, "+ -> -"), "killed");
     assert_eq!(outcome(&report, "Calc.IsAdult", 11, ">= -> >"), "killed");
+    // A table of constants, picked where the test reads it.
+    assert_eq!(
+        outcome(&report, "(outside functions)", 56, "+ -> -"),
+        "killed"
+    );
     // The loop never ends with `distance += step`.
     assert_eq!(outcome(&report, "Calc.Count", 18, "-= -> +="), "timeout");
     // Zero gets through to a kill of the test host: the worker says it
@@ -239,6 +244,11 @@ fn mutation_runs_in_sets_on_xunit_v3() {
         outcome(&report, "Calc.Scaled", 53, ">= -> >"),
         "survived",
         "{report}"
+    );
+    // A table of constants, picked where the test reads it.
+    assert_eq!(
+        outcome(&report, "(outside functions)", 66, "+ -> -"),
+        "killed"
     );
     // Reached on another thread, from a nested class, and only in a class fixture.
     assert_eq!(
@@ -330,6 +340,11 @@ fn mutation_runs_on_a_dotnet_solution() {
     // Built in a static field initializer, inside whichever test touches the
     // class first: every test runs with it, so the one that checks the values kills it.
     assert_eq!(outcome(&first, "Codes.Build", 17, "* -> /"), "killed");
+    // A table of constants: only the test that reads it can tell, by the
+    // letter it reads.
+    let letter = |change| outcome(&first, "(outside functions)", 11, change);
+    assert_eq!(letter("\"A\" -> \"\""), "killed");
+    assert_eq!(letter("\"B\" -> \"\""), "survived");
     // Built once like an EF Core model, inside OnModelCreating behind a
     // `??=` cache: the test that checks the value runs with it.
     assert_eq!(
@@ -595,7 +610,7 @@ fn mutation_runs_on_a_dotnet_solution() {
     );
     // One run per mutant, a crashed one included, plus a second, longer run
     // for each that timed out (a busy machine or an endless loop).
-    let tally = |name: &str| alone["tally"][name].as_u64().unwrap();
+    let tally = |name: &str| tallied(&alone, name);
     // A survivor whose value no test changed needs no run.
     let unchanged = alone["functions"]
         .as_array()
@@ -648,7 +663,15 @@ fn mutation_runs_on_a_dotnet_solution() {
     let (code, late) = run(root, &["--no-cache", "--max-minutes", "0"]);
     assert_eq!(code, 4, "{late}");
     assert_eq!(late["budgetHit"], true);
-    assert_eq!(late["tally"]["untested"], total, "{late}");
+    assert_eq!(tallied(&late, "untested"), total as u64, "{late}");
+}
+
+/// How many mutants have the outcome, those outside functions included.
+fn tallied(report: &Value, name: &str) -> u64 {
+    [&report["tally"], &report["outsideFunctions"]["tally"]]
+        .iter()
+        .map(|tally| tally[name].as_u64().unwrap())
+        .sum()
 }
 
 /// A command started now, waited for later.
