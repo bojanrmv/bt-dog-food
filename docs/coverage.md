@@ -64,10 +64,8 @@ The CRAP status combines with the complexity status: the worse of the two wins. 
 dgf coverage TestResults --changes --floor 90
 ```
 
-It matches a file more strictly than `analyze --coverage` does: the report's path must be the end of the file's path, or the two must share the file's whole path inside the repository. A file that only shares its name with one in the reports is not matched.
-
 ## How functions and reports are matched
 
 - Coverage is per line. A function's coverage is the share of its *instrumented* lines (the lines the report lists) that ran at least once. Functions with no instrumented line show `–`.
-- Report paths are often absolute, or relative to a build folder. `dgf` matches a report file to a source file by the longest run of trailing path parts (`src/Shop/Pricing.cs`), so reports made on another machine or in CI still match. Separators and letter case do not matter.
+- Report paths are often absolute, or relative to a build folder. `dgf` matches a report file to a source file when the report's whole path is the end of the file's path, or both end in the file's path inside the repository (`src/Shop/Pricing.cs`), so reports made on another machine or in CI still match. A file that only shares its name with one in the reports is not matched. Separators and letter case do not matter.
 - Cobertura `<source>` folders are applied when the report has exactly one.

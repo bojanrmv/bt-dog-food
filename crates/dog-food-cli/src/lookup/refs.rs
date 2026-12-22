@@ -110,7 +110,7 @@ pub fn run(args: Args) -> Result<ExitCode, Failure> {
 
 /// The lines of `file` that use one of `names`; `None` when it has none.
 fn search(file: &Path, cwd: &Path, names: &[&str]) -> Option<FileRows> {
-    let text = std::fs::read_to_string(file).ok()?;
+    let text = dog_food_core::read_source(file).ok()?;
     if !names.iter().any(|name| text.contains(name)) {
         return None;
     }

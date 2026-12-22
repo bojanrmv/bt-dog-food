@@ -33,6 +33,10 @@ impl FileChange {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+    output(dir, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn output(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -48,7 +52,7 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
             stderr.trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 fn first_line(text: String) -> Option<String> {
@@ -209,7 +213,7 @@ pub fn short(root: &Path, commit: &str) -> String {
 
 /// A file's content at `commit`, or `None` if it did not exist there.
 pub fn show(root: &Path, commit: &str, path: &str) -> Option<String> {
-    run(root, &["show", &format!("{commit}:{path}")]).ok()
+    source(root, &format!("{commit}:{path}"))
 }
 
 /// Files that differ between `commit` and the working tree (committed and
@@ -381,7 +385,14 @@ fn all_changes(root: &Path, commit: &str, staged: bool) -> Result<Vec<FileChange
 
 /// A file's content as staged for the next commit.
 pub fn staged(root: &Path, path: &str) -> Option<String> {
-    run(root, &["show", &format!(":{path}")]).ok()
+    source(root, &format!(":{path}"))
+}
+
+/// The text of a source file git holds, decoded as one on disk is.
+fn source(root: &Path, object: &str) -> Option<String> {
+    output(root, &["show", object])
+        .ok()
+        .map(dog_food_core::decode)
 }
 
 /// Where git keeps `name` (e.g. `hooks/pre-commit`), honoring core.hooksPath.
@@ -419,7 +430,20 @@ fn read_line(file: &mut FileChange, line: &str) {
         file.old_path = Some(path.to_string());
     } else if let Some(path) = line.strip_prefix("+++ b/") {
         file.path = path.to_string();
+    } else if let Some(paths) = line.strip_prefix("Binary files ") {
+        read_binary(file, paths);
     }
+}
+
+/// `a/x and b/x differ`: git takes UTF-16 for binary and tells no lines, so
+/// every line counts as changed.
+fn read_binary(file: &mut FileChange, paths: &str) {
+    let Some((old, new)) = paths.split_once(" and b/") else {
+        return;
+    };
+    file.old_path = old.strip_prefix("a/").map(str::to_string);
+    file.path = new.trim_end_matches(" differ").to_string();
+    file.ranges = vec![(1, usize::MAX)];
 }
 
 /// The new-side lines of a hunk header such as `-12,3 +15,4 @@`. A pure
@@ -497,6 +521,21 @@ rename to new/Name.cs
         assert_eq!(files[2].old_path.as_deref(), Some("old/Name.cs"));
         // A pure deletion after line 3 touches lines 3 and 4.
         assert_eq!(files[2].ranges, [(3, 4)]);
+    }
+
+    #[test]
+    fn a_file_git_takes_for_binary_changed_as_a_whole() {
+        let files = parse_diff(
+            "diff --git a/A.cs b/A.cs\nindex 1..2 100644\nBinary files a/A.cs and b/A.cs differ\n\
+             diff --git a/B.cs b/B.cs\nnew file mode 100644\nBinary files /dev/null and b/B.cs differ\n\
+             diff --git a/C.cs b/C.cs\ndeleted file mode 100644\nBinary files a/C.cs and /dev/null differ\n",
+        );
+        let found: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.old_path.as_deref()))
+            .collect();
+        assert_eq!(found, [("A.cs", Some("A.cs")), ("B.cs", None)]);
+        assert!(files[0].touches(500, 900));
     }
 
     #[test]

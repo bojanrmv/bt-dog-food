@@ -49,7 +49,13 @@ impl Coverage {
         let mut coverage = Coverage::default();
         for path in paths {
             for report in reports_in(path)? {
-                coverage.read(&report)?;
+                let known = coverage.read(&report)?;
+                if !known && report == *path {
+                    return Err(format!(
+                        "{}: not a Cobertura, OpenCover or LCOV report",
+                        path.display()
+                    ));
+                }
             }
         }
         if coverage.sources.is_empty() {
@@ -58,13 +64,16 @@ impl Coverage {
         Ok(coverage)
     }
 
-    fn read(&mut self, path: &Path) -> Result<(), String> {
+    /// Adds the report at `path`; false when it is not one dgf knows.
+    fn read(&mut self, path: &Path) -> Result<bool, String> {
         let text =
             std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
         let files = if is_lcov(path, &text) {
             read_lcov(&text)
         } else if text.contains("<CoverageSession") {
             read_opencover(&text).map_err(|err| format!("{}: {err}", path.display()))?
+        } else if !text.contains("<coverage") {
+            return Ok(false);
         } else {
             read_cobertura(&text).map_err(|err| format!("{}: {err}", path.display()))?
         };
@@ -73,7 +82,7 @@ impl Coverage {
             self.merge_branches(&found.file, found.branches);
         }
         self.sources.push(path.to_path_buf());
-        Ok(())
+        Ok(true)
     }
 
     /// Several reports may cover the same file (one per test project): hits add up.
@@ -111,10 +120,11 @@ impl Coverage {
         }
     }
 
-    /// The report entry for `path`: the one sharing the longest run of trailing
-    /// path components, since reports use absolute or project-relative paths.
-    pub fn for_file(&self, path: &Path) -> Option<&Lines> {
-        best_match(&self.files, path)
+    /// The lines of `path`, a file in the repository at `root`: see
+    /// [`Coverage::of`].
+    pub fn for_file(&self, path: &Path, root: &Path) -> Option<&Lines> {
+        let relative = path.strip_prefix(root).unwrap_or(Path::new(""));
+        self.of(path, relative).map(|(lines, _)| lines)
     }
 
     /// The lines and branches of `path` when a report surely means this
@@ -128,28 +138,14 @@ impl Coverage {
             .files
             .iter()
             .map(|(key, lines)| (shared_suffix(key, &wanted), key, lines))
-            .filter(|(shared, key, _)| *shared > 0 && (*shared == key.len() || *shared >= whole))
+            .filter(|(shared, key, _)| {
+                *shared > 0 && (*shared == key.len() || (whole > 0 && *shared >= whole))
+            })
             .max_by_key(|(shared, _, _)| *shared)
             .map(|(_, key, lines)| (key, lines))?;
         let branches = self.branches.iter().find(|(other, _)| other == key);
         Some((lines, branches.map(|(_, found)| found)))
     }
-
-    /// The branches of `path`, matched as [`Coverage::for_file`] does; `None`
-    /// when no report has a branch in it.
-    pub fn branches_for(&self, path: &Path) -> Option<&Branches> {
-        best_match(&self.branches, path)
-    }
-}
-
-fn best_match<'a, T>(files: &'a [(Vec<String>, T)], path: &Path) -> Option<&'a T> {
-    let wanted = components(path);
-    files
-        .iter()
-        .map(|(key, found)| (shared_suffix(key, &wanted), found))
-        .filter(|(shared, _)| *shared > 0)
-        .max_by_key(|(shared, _)| *shared)
-        .map(|(_, found)| found)
 }
 
 /// Combines the hits of `more` into `hits`, branch by branch.
@@ -703,10 +699,13 @@ mod tests {
             "SRC/A.ts",
             [(4, vec![0, 2, 1]), (9, vec![0])].into_iter().collect(),
         );
-        let branches = coverage.branches_for(Path::new("src/a.ts")).unwrap();
+        coverage.merge("src/a.ts", [(4, 1)].into_iter().collect());
+        coverage.merge("src/b.ts", [(1, 1)].into_iter().collect());
+        let of = |path: &str| coverage.of(Path::new(path), Path::new(path)).unwrap();
+        let branches = of("src/a.ts").1.unwrap();
         assert_eq!(branches[&4], [1, 2, 1]);
         assert_eq!(branches[&9], [0]);
-        assert!(coverage.branches_for(Path::new("src/b.ts")).is_none());
+        assert!(of("src/b.ts").1.is_none());
     }
 
     #[test]
@@ -730,10 +729,15 @@ mod tests {
         coverage.merge("D:/shop/src/Cart.cs", [(1, 1)].into_iter().collect());
         coverage.merge("D:/shop/tests/Cart.cs", [(1, 0)].into_iter().collect());
         let lines = coverage
-            .for_file(Path::new("C:/ci/work/shop/src/Cart.cs"))
+            .for_file(
+                Path::new("C:/ci/work/shop/src/Cart.cs"),
+                Path::new("C:/ci/work/shop"),
+            )
             .unwrap();
         assert_eq!(lines.get(&1), Some(&1));
-        assert!(coverage.for_file(Path::new("src/Order.cs")).is_none());
+        assert!(coverage
+            .for_file(Path::new("src/Order.cs"), Path::new(""))
+            .is_none());
     }
 
     #[test]
@@ -768,7 +772,10 @@ mod tests {
         coverage.merge("src/a.ts", [(1, 1), (2, 0)].into_iter().collect());
         coverage.merge("SRC/A.ts", [(2, 2)].into_iter().collect());
         assert_eq!(
-            coverage.for_file(Path::new("src/a.ts")).unwrap().get(&2),
+            coverage
+                .for_file(Path::new("src/a.ts"), Path::new(""))
+                .unwrap()
+                .get(&2),
             Some(&2)
         );
     }
@@ -783,6 +790,14 @@ mod tests {
         std::fs::write(dir.path().join("notes.xml"), "<x/>").unwrap();
         let coverage = Coverage::load(&[dir.path().to_path_buf()]).unwrap();
         assert_eq!(coverage.sources.len(), 2);
-        assert!(coverage.for_file(Path::new("src/checkout.ts")).is_some());
+        assert!(coverage
+            .for_file(Path::new("src/checkout.ts"), Path::new(""))
+            .is_some());
+        // In a folder, what is no report is passed over; by name, it is an error.
+        let other = dir.path().join("coverage.xml");
+        std::fs::write(&other, "<results/>").unwrap();
+        let coverage = Coverage::load(&[dir.path().to_path_buf()]).unwrap();
+        assert_eq!(coverage.sources.len(), 2);
+        assert!(Coverage::load(&[other]).unwrap_err().contains("not a"));
     }
 }
