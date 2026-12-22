@@ -61,12 +61,10 @@ fn guard_mutants_are_killed(report: &Value) {
     }
 }
 
-/// Every mutant's outcome, without the one whose test is whichever runs first
-/// in its process: its verdict is not the same in every run.
+/// Every mutant's outcome.
 fn verdicts(report: &Value) -> Vec<(&Value, &Value)> {
     let functions = report["functions"].as_array().unwrap().iter();
     functions
-        .filter(|f| f["name"] != "Catalog.Build")
         .flat_map(|f| f["mutants"].as_array().unwrap())
         .map(|m| (&m["mutant"], &m["outcome"]))
         .collect()
@@ -322,6 +320,16 @@ fn mutation_runs_on_a_dotnet_solution() {
     // `??=` cache: the test that checks the value runs with it.
     assert_eq!(
         outcome(&first, "Catalog.OnModelCreating", 22, "* -> /"),
+        "killed"
+    );
+    // Called by the member that fills the static, in whichever test asks first.
+    assert_eq!(
+        outcome(
+            &first,
+            "Catalog.Build",
+            16,
+            "OnModelCreating(catalog); -> ;"
+        ),
         "killed"
     );
     // Filled by a lazy cache on first use: the same, through GetOrAdd.
@@ -586,9 +594,8 @@ fn mutation_runs_on_a_dotnet_solution() {
     let tested =
         tally("killed") + tally("survived") + tally("timeout") + tally("runtimeError") - unchanged;
     let retries = alone["timings"]["retries"].as_u64().unwrap();
-    // Catalog.Build's mutant is in setup that runs once per process: a worker
-    // that already ran it passes without the mutant taking effect, and the
-    // mutant runs once more in a fresh process.
+    // A test can pass without its mutant taking effect, in a worker that filled
+    // a cached value earlier: that mutant runs once more in a fresh process.
     let runs = alone["timings"]["testRuns"].as_u64().unwrap();
     assert!(
         (tested + retries..=tested + retries + 1).contains(&runs),

@@ -22,7 +22,7 @@ use tree_sitter::Node;
 
 use crate::{Error, Language};
 
-pub use statics::members_with_changing_statics;
+pub use statics::{members_with_changing_statics, static_fills, Fill};
 pub use suppress::Suppression;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

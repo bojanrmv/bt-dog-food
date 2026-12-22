@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use dog_food_core::mutate::members_with_changing_statics;
+use dog_food_core::mutate::{members_with_changing_statics, static_fills};
 
 use super::exec::{self, fresh_folder, write_plan, Located};
 use super::projects::TestProject;
@@ -77,6 +77,8 @@ pub struct Dotnet {
     owners: HashMap<usize, String>,
     /// The mutants in members that use a static which changes while tests run.
     stateful: HashSet<usize>,
+    /// The members that fill a static on first use.
+    fills: Fills,
     /// Test runs at once (`--jobs`): the baseline splits across that many workers.
     jobs: usize,
     /// Each test's time in the last run's baseline.
@@ -159,6 +161,7 @@ impl Dotnet {
             warmup: Mutex::new(HashMap::new()),
             owners: owners(sandbox, files),
             stateful: files.par_iter().flat_map_iter(stateful).collect(),
+            fills: Fills::of(files),
             jobs: jobs.max(1),
             last_times: Mutex::new(HashMap::new()),
             notes: Mutex::new(Vec::new()),
@@ -988,7 +991,9 @@ impl Engine for Dotnet {
         }
         let folder = fresh_folder(&self.sandbox, "baseline")?;
         let reached = folder.join("reach");
-        std::fs::create_dir_all(&reached).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&reached)
+            .and_then(|()| std::fs::write(reached.join("fills.txt"), self.fills.members.join("\n")))
+            .map_err(|err| err.to_string())?;
         let started = Instant::now();
         self.targets()?;
         let runs = self.runs_for(None, &Reach::default());
@@ -1016,7 +1021,7 @@ impl Engine for Dotnet {
         };
         record_reach(
             &mut reach,
-            &exec::files_of(&reached, "reach-"),
+            &self.fills.sorted_out(exec::files_of(&reached, "reach-")),
             &exec::lines_of(&reached, "pending-"),
         );
         reach.hits = exec::Hits::read(&reached);
@@ -1380,6 +1385,61 @@ fn stateful(file: &FileMutants) -> Vec<usize> {
         .filter(|m| members.iter().any(|range| range.contains(&m.start_byte)))
         .map(|m| m.id)
         .collect()
+}
+
+/// The members that fill a static on first use. What the fill runs, runs once
+/// per process, in whichever test asks first.
+#[derive(Default)]
+struct Fills {
+    /// "Type.member" for each, as the switch names them.
+    members: Vec<String>,
+    /// The mutants in those members that run on every use: the check itself.
+    every_use: HashSet<usize>,
+}
+
+impl Fills {
+    fn of(files: &[FileMutants]) -> Fills {
+        let mut found = Fills::default();
+        let fills = files
+            .par_iter()
+            .map(|file| (file, static_fills(&file.source).unwrap_or_default()));
+        for (file, fills) in fills.collect::<Vec<_>>() {
+            for fill in fills {
+                let names = fill.names.iter().map(|n| format!("{}.{n}", fill.owner));
+                found.members.extend(names);
+                let once = |at: usize| fill.parts.iter().any(|part| part.contains(&at));
+                let every_use = file
+                    .mutants
+                    .iter()
+                    .filter(|m| fill.member.contains(&m.start_byte) && !once(m.start_byte));
+                found.every_use.extend(every_use.map(|m| m.id));
+            }
+        }
+        found
+    }
+
+    /// Reach lines of kind "fill" as "lazy" ones where the fill runs the
+    /// mutant, and as the test's own where every use does.
+    fn sorted_out(&self, files: Vec<Vec<String>>) -> Vec<Vec<String>> {
+        let line = |line: String| self.sort_out(&line).unwrap_or(line);
+        files
+            .into_iter()
+            .map(|lines| lines.into_iter().map(line).collect())
+            .collect()
+    }
+
+    fn sort_out(&self, line: &str) -> Option<String> {
+        let (id, test) = line
+            .trim_end()
+            .strip_suffix("\tfill")?
+            .strip_prefix('\t')?
+            .split_once('\t')?;
+        Some(if self.every_use.contains(&id.parse().ok()?) {
+            format!("{test}\t{id}")
+        } else {
+            format!("\t{id}\t{test}\tlazy")
+        })
+    }
 }
 
 /// Whether the worker can match `filter` itself: none, or conditions on
@@ -2461,6 +2521,21 @@ mod tests {
             &[],
         );
         assert!(old.outside.contains(&5));
+    }
+
+    #[test]
+    fn a_static_filled_on_first_use_runs_once_and_its_check_for_each_test() {
+        let fills = Fills {
+            every_use: HashSet::from([1]),
+            ..Fills::default()
+        };
+        let lines = ["\t1\tA.one\tfill", "\t2\tA.one\tfill", "A.two\t1"];
+        let lines = lines.map(String::from).to_vec();
+        let mut reach = Reach::default();
+        record_reach(&mut reach, &fills.sorted_out(vec![lines]), &[]);
+        assert_eq!(reach.outside, HashSet::from([2]));
+        assert_eq!(reach.by_mutant[&1].len(), 2);
+        assert!(!reach.by_mutant.contains_key(&2));
     }
 
     #[test]
