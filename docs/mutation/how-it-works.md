@@ -44,6 +44,8 @@
    - *survived*, *no tests*, *timeout*: no file of the chosen test projects (or test files of the package) changed, and the filters are the same, since any new or changed test could kill it;
    - *did not compile*: nothing more.
 
+   A result that no longer holds still saves work. A survivor skips the tests that passed with it and did not change since, and is a survivor again without a run when no other test reaches it. A test counts as changed when its file did, or a test file it mentions (a base class, an import), or any other file of the test projects (a helper, a fixture, data), the build settings or the filters. Mutants reached outside any test, and those in code that keeps state, run with every test again. A killed mutant tries the test that killed it first. `--rerun-survivors` runs survivors with every test.
+
    The cache also records the test files that reach each mutant. When a branch changes a test file, `--changes` adds the functions whose mutants that file reached last time (reason `tests`); the rules above then decide what is tested again.
 
    The cache does not notice a change to other production code that makes a killing test miss the mutant; `--no-cache` tests everything again (and saves the new results). Runs that finish at the same time merge their results under a file lock, and the file is replaced in one step, so a reader never sees half of it. Entries unused for 30 days are dropped. `dgf analyze` reads the same cache to fill the MUTATION column in every report format.

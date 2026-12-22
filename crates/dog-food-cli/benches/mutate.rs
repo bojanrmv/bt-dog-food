@@ -7,7 +7,9 @@
 //! The binary of this checkout always runs, last. The binaries take turns, so
 //! a machine that gets busier slows all of them, and each has a repository and
 //! a sandbox of its own. The first round fills the sandboxes and is not
-//! counted. Compare the times only where the verdicts are the same: a
+//! counted. A sample with an `edited` test file is run with the cache of its
+//! run before, after a change to that file; the others run without a cache.
+//! Compare the times only where the verdicts are the same: a
 //! difference is listed. Needs git, a .NET 10 SDK, node and npm.
 
 #[path = "../tests/common/mod.rs"]
@@ -28,51 +30,74 @@ struct Sample {
     name: &'static str,
     repository: &'static str,
     file: &'static str,
+    /// The test file that changes before each run, which uses the cache.
+    edited: Option<&'static str>,
     about: &'static str,
 }
 
-const SAMPLES: [Sample; 7] = [
+const SAMPLES: [Sample; 9] = [
     Sample {
         name: "hot",
         repository: "dotnet",
         file: "src/Work/Hot.cs",
+        edited: None,
         about: "C#, switches hit in loops",
     },
     Sample {
         name: "fixture",
         repository: "dotnet",
         file: "src/Work/Rates.cs",
+        edited: None,
         about: "C#, a class fixture that takes 0.4 s",
     },
     Sample {
         name: "static",
         repository: "dotnet",
         file: "src/Work/Table.cs",
+        edited: None,
         about: "C#, tables built once per process",
     },
     Sample {
         name: "choice",
         repository: "dotnet",
         file: "src/Work/Fee.cs",
+        edited: None,
         about: "C#, a quick test and slow ones reach the same code",
     },
     Sample {
         name: "endless",
         repository: "dotnet",
         file: "src/Work/Endless.cs",
+        edited: None,
         about: "C#, a loop that never ends",
     },
     Sample {
         name: "vitest",
         repository: "vitest",
         file: "src/price.ts",
+        edited: None,
         about: "TypeScript, many mutants on one test",
     },
     Sample {
         name: "endless-vitest",
         repository: "vitest",
         file: "src/endless.ts",
+        edited: None,
         about: "TypeScript, a loop that never ends",
+    },
+    Sample {
+        name: "edited",
+        repository: "dotnet",
+        file: "src/Work/Quote.cs",
+        edited: Some("tests/Work.Tests/QuoteTests.cs"),
+        about: "C#, again after a change to one of two test files",
+    },
+    Sample {
+        name: "edited-vitest",
+        repository: "vitest",
+        file: "src/order.ts",
+        edited: Some("tests/order.test.ts"),
+        about: "TypeScript, again after a change to one of two test files",
     },
 ];
 
@@ -157,16 +182,19 @@ fn repository(sample: &Sample, index: usize) -> PathBuf {
     dir
 }
 
-fn run(binary: &Path, repo: &Path, file: &str) -> Run {
+/// A change to a test file that leaves its tests as they are.
+fn edit(file: &Path) {
+    let text = std::fs::read_to_string(file).unwrap();
+    std::fs::write(file, text + "// edited\n").unwrap();
+}
+
+fn run(binary: &Path, repo: &Path, sample: &Sample) -> Run {
+    if let Some(edited) = sample.edited {
+        edit(&repo.join(edited));
+    }
     let output = Command::new(binary)
-        .args([
-            "mutate",
-            file,
-            "--run",
-            "--no-cache",
-            "--min-complexity",
-            "1",
-        ])
+        .args(["mutate", sample.file, "--run", "--min-complexity", "1"])
+        .args(sample.edited.is_none().then_some("--no-cache"))
         .args(["--format", "json"])
         .current_dir(repo)
         .output()
@@ -238,7 +266,7 @@ fn measure(sample: &Sample, args: &Args) -> Vec<Vec<Run>> {
     let mut all: Vec<Vec<Run>> = args.binaries.iter().map(|_| Vec::new()).collect();
     for round in 0..=args.runs {
         for (index, binary) in args.binaries.iter().enumerate() {
-            let run = run(binary, &repos[index], sample.file);
+            let run = run(binary, &repos[index], sample);
             if round > 0 {
                 all[index].push(run);
             }

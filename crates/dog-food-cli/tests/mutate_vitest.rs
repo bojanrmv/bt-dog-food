@@ -94,4 +94,18 @@ fn mutation_runs_on_a_vitest_package() {
     // The test of lib/greeting.ts imports no mutated file.
     let notes = report["notes"].to_string();
     assert!(notes.contains("2 of 3 test files"), "{report}");
+
+    // A new test file: a survivor runs with its tests only, and can die of them.
+    let added = root.join("tests/adult.test.ts");
+    let text = "import { expect, it } from \"vitest\";\n\
+        import { isAdult } from \"../src/calc\";\n\
+        it(\"takes eighteen as adult\", () => expect(isAdult(18)).toBe(true));\n";
+    std::fs::write(&added, text).unwrap();
+    let (_, tested) = run(root, &[]);
+    let again = run(root, &["--no-cache"]).1;
+    std::fs::remove_file(&added).unwrap();
+    assert_eq!(outcome(&tested, "isAdult", 11, ">= -> >"), "killed");
+    assert_eq!(outcome(&tested, "notify", 36, "> -> >="), "survived");
+    assert_eq!(tested["tally"], again["tally"], "{tested}");
+    assert!(runs(&tested) < runs(&again), "{tested}");
 }

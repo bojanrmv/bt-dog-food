@@ -6,8 +6,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
+use super::evidence::{Prints, TestSource};
 use super::projects::{self, TestProject};
 use super::sandbox::{self, Kind, SKIP};
 use super::{fnv, Options};
@@ -29,6 +30,10 @@ pub struct Scope {
     pub build: u64,
     /// Fingerprint of every file of the chosen tests, and their filters.
     pub test_set: u64,
+    /// Every file of the chosen tests, and their filters.
+    test_files: Vec<PathBuf>,
+    filters: Vec<String>,
+    prints: OnceLock<Prints>,
     /// File hashes by path relative to the root, read once.
     hashes: Mutex<HashMap<String, Option<u64>>>,
 }
@@ -88,7 +93,8 @@ impl Scope {
             .iter()
             .map(|t| format!("{}={:?}", t.name(), t.filter))
             .collect();
-        let test_set = fingerprint(&root, &files_under(&test_folders, |_| true), &filters);
+        let test_files = files_under(&test_folders, |_| true);
+        let test_set = fingerprint(&root, &test_files, &filters);
         Ok(Scope {
             kind: Kind::CSharp,
             roots: sandbox_roots(&root, folders, options.sandbox),
@@ -96,6 +102,9 @@ impl Scope {
             test_set,
             tests,
             left_out,
+            test_files,
+            filters,
+            prints: OnceLock::new(),
             hashes: Mutex::default(),
             root,
         })
@@ -119,6 +128,9 @@ impl Scope {
             test_set: fingerprint(&root, &tests, &[]),
             tests: Vec::new(),
             left_out: Vec::new(),
+            test_files: tests,
+            filters: Vec::new(),
+            prints: OnceLock::new(),
             hashes: Mutex::default(),
             root,
         })
@@ -135,8 +147,29 @@ impl Scope {
             left_out: Vec::new(),
             build,
             test_set,
+            test_files: Vec::new(),
+            filters: Vec::new(),
+            prints: OnceLock::new(),
             hashes: Mutex::default(),
         }
+    }
+
+    /// Fingerprints of the tests per file, from the files as they are at the
+    /// first call.
+    pub fn prints(&self) -> &Prints {
+        self.prints.get_or_init(|| {
+            let files = self.test_files.iter().map(|file| {
+                let relative = file.strip_prefix(&self.root).unwrap_or(file);
+                TestSource {
+                    path: relative.to_string_lossy().replace('\\', "/"),
+                    content: std::fs::read(file).unwrap_or_default(),
+                }
+            });
+            let build = self.build.to_le_bytes();
+            let mut setup: Vec<&[u8]> = vec![&build];
+            setup.extend(self.filters.iter().map(|f| f.as_bytes()));
+            Prints::new(self.kind, files.collect(), &setup)
+        })
     }
 
     /// Hash of a file's content, by its path relative to the root.

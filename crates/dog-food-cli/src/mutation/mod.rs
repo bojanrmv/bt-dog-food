@@ -19,6 +19,7 @@ mod build;
 pub mod cache;
 mod check;
 mod dotnet;
+mod evidence;
 mod exec;
 pub mod log;
 mod node;
@@ -338,6 +339,8 @@ pub struct Reach {
     pub probed: HashSet<usize>,
     /// For those: the tests in which their value differed from the original's.
     pub changed: HashMap<usize, BTreeSet<String>>,
+    /// The test that killed a mutant in an earlier run: tried first.
+    pub first: HashMap<usize, String>,
     /// TypeScript: a run takes every test of the test files it is given, not
     /// only the tests it is for, and every test is listed under two names.
     pub whole_homes: bool,
@@ -377,6 +380,38 @@ impl Reach {
             }
         }
         unchanged
+    }
+
+    /// Takes the tests that `passed` says a mutant passed, as they are now,
+    /// from what reaches it. Not for a mutant reached outside any test, which
+    /// runs with every test, nor one `mixed` says depends on what else ran.
+    fn leave_out_passed(
+        &mut self,
+        passed: &HashMap<usize, Vec<u64>>,
+        prints: &evidence::Prints,
+        mixed: impl Fn(usize) -> bool,
+    ) -> HashMap<usize, BTreeSet<String>> {
+        let mut left_out = HashMap::new();
+        for (id, known) in passed {
+            if self.outside.contains(id) || mixed(*id) {
+                continue;
+            }
+            let Some(tests) = self.by_mutant.get(id) else {
+                continue;
+            };
+            let skipped: BTreeSet<String> = prints
+                .groups(tests, self)
+                .into_iter()
+                .filter(|group| known.contains(&group.print))
+                .flat_map(|group| group.tests)
+                .cloned()
+                .collect();
+            if let Some(tests) = self.by_mutant.get_mut(id).filter(|_| !skipped.is_empty()) {
+                tests.retain(|t| !skipped.contains(t));
+                left_out.insert(*id, skipped);
+            }
+        }
+        left_out
     }
 
     /// Leaves out the tests that fail anyway: they cannot tell a mutant apart.
@@ -778,8 +813,15 @@ fn run_one(
     if options.use_cache {
         from_cache(cache, &pending, &scope, options, result);
     }
-    let killed_by = test_open(language, &scope, &pending, options, result);
-    store(cache, &pending, &scope, &killed_by, result);
+    let mut earlier = cache::Learned::default();
+    if options.use_cache {
+        earlier = cache.earlier(&pending, &scope);
+    }
+    if options.rerun_survivors {
+        earlier.passed.clear();
+    }
+    let learned = test_open(language, &scope, &pending, options, earlier, result);
+    store(cache, &pending, &scope, &learned, result);
     note_left_out(&scope, &pending, result);
     true
 }
@@ -844,8 +886,9 @@ fn test_open(
     scope: &Scope,
     pending: &[&Target],
     options: &Options,
+    earlier: cache::Learned,
     result: &mut RunResult,
-) -> cache::KilledBy {
+) -> cache::Learned {
     let open: Vec<usize> = pending
         .iter()
         .flat_map(|t| &t.mutants)
@@ -853,7 +896,7 @@ fn test_open(
         .filter(|id| !result.outcomes.contains_key(id))
         .collect();
     if open.is_empty() {
-        return cache::KilledBy::new();
+        return cache::Learned::default();
     }
     if options.cached_only {
         result.notes.push(format!(
@@ -863,7 +906,7 @@ fn test_open(
         result
             .untested
             .extend(open.iter().map(|id| (*id, Untested::NotCached)));
-        return cache::KilledBy::new();
+        return cache::Learned::default();
     }
     let total = pending.iter().map(|t| t.mutants.len()).sum::<usize>();
     progress(&format!(
@@ -871,9 +914,12 @@ fn test_open(
         total - open.len(),
         open.len()
     ));
-    run_language(scope, pending, options, result).unwrap_or_else(|err| {
+    // Before the sandbox copies them: a test file edited during the run is
+    // not the one that ran.
+    scope.prints();
+    run_language(scope, pending, options, earlier, result).unwrap_or_else(|err| {
         failed(language, err, pending, result);
-        cache::KilledBy::new()
+        cache::Learned::default()
     })
 }
 
@@ -882,7 +928,7 @@ fn store(
     cache: &mut cache::Cache,
     pending: &[&Target],
     scope: &Scope,
-    killed_by: &cache::KilledBy,
+    learned: &cache::Learned,
     result: &RunResult,
 ) {
     let fresh: HashMap<usize, Outcome> = result
@@ -895,7 +941,7 @@ fn store(
         pending,
         scope,
         &fresh,
-        killed_by,
+        learned,
         &result.reached_files,
         &result.reached,
     );
@@ -1211,14 +1257,15 @@ fn build_args(options: &Options) -> Vec<String> {
     args
 }
 
-/// Builds, records reach and tests the open mutants of one language; returns
-/// the source files of the tests that killed each mutant.
+/// Builds, records reach and tests the open mutants of one language, less
+/// what `earlier` runs already tell; returns what to remember about them.
 fn run_language(
     scope: &Scope,
     targets: &[&Target],
     options: &Options,
+    earlier: cache::Learned,
     result: &mut RunResult,
-) -> Result<cache::KilledBy, String> {
+) -> Result<cache::Learned, String> {
     let started = Instant::now();
     let budget = options.budget;
     let mut prepared = prepare(scope, &scope.roots, targets, options, &result.outcomes)?;
@@ -1274,7 +1321,7 @@ fn run_language(
     if status == build::Built::OutOfTime {
         result.notes.extend(prepared.engine.notes());
         mark_untested(&prepared.files, result, Untested::Build);
-        return Ok(cache::KilledBy::new());
+        return Ok(cache::Learned::default());
     }
     let in_build = prepared.engine.runs_tests_to_build();
     tell_reach_starts(in_build, built, started);
@@ -1284,7 +1331,7 @@ fn run_language(
     }
     let Some(mut reach) = reached.map_err(|err| with_test_hint(err, scope))? else {
         mark_untested(&prepared.files, result, Untested::Baseline);
-        return Ok(cache::KilledBy::new());
+        return Ok(cache::Learned::default());
     };
     add_baseline_time(result, reach.duration, in_build);
     progress(&format!(
@@ -1301,6 +1348,9 @@ fn run_language(
     if let Some(types) = types {
         types.finish(budget, result);
     }
+    reach.first = earlier.killer;
+    let engine = prepared.engine.as_ref();
+    let skipped = skip_passed(&mut reach, earlier.passed, scope, engine, result);
     let tested = Instant::now();
     let candidates: Vec<usize> = prepared
         .files
@@ -1316,13 +1366,102 @@ fn run_language(
         result,
     )?;
     result.mutants += tested.elapsed();
+    count_skipped(skipped, &mut reach, result);
     log_end(&candidates, result, tested);
     log_survivors(&prepared.files, &reach, result);
     untested_by_skipped(&prepared, &candidates, result);
     untested_by_failing(judged_by_failing, result);
     result.notes.extend(prepared.engine.notes());
     mark_untested(&prepared.files, result, Untested::TestRuns);
-    Ok(killer_files(killers, &reach))
+    Ok(cache::Learned {
+        passed: passed_prints(&reach, scope, prepared.engine.as_ref(), result),
+        killer: quickest_killers(&killers, &reach),
+        killed_by: killer_files(killers, &reach),
+    })
+}
+
+/// Takes the tests that survivors of an earlier run passed, and that did not
+/// change since, out of `reach`; a mutant with no other test is a survivor
+/// again. Returns those tests.
+fn skip_passed(
+    reach: &mut Reach,
+    mut passed: HashMap<usize, Vec<u64>>,
+    scope: &Scope,
+    engine: &dyn Engine,
+    result: &mut RunResult,
+) -> HashMap<usize, BTreeSet<String>> {
+    passed.retain(|id, _| !result.outcomes.contains_key(id));
+    let skipped = reach.leave_out_passed(&passed, scope.prints(), |id| engine.keeps_state(id));
+    let settled: Vec<usize> = skipped
+        .keys()
+        .copied()
+        .filter(|id| reach.by_mutant[id].is_empty())
+        .collect();
+    if !skipped.is_empty() {
+        progress(&format!(
+            "{} survivors of an earlier run skip the tests they passed that did not change; {} of them have no other test",
+            skipped.len(),
+            settled.len()
+        ));
+    }
+    for id in settled {
+        result.outcomes.insert(id, Outcome::Survived);
+    }
+    skipped
+}
+
+/// Puts the `skipped` tests back into what the run says about each mutant:
+/// they reach it, and they passed.
+fn count_skipped(
+    skipped: HashMap<usize, BTreeSet<String>>,
+    reach: &mut Reach,
+    result: &mut RunResult,
+) {
+    for (id, tests) in skipped {
+        if let Some((ran, of)) = result.partial.get_mut(&id) {
+            *ran += tests.len();
+            *of += tests.len();
+        }
+        if result.outcomes.get(&id) == Some(&Outcome::Survived) {
+            let passed = result.passed.entry(id).or_default();
+            passed.extend(tests.iter().cloned());
+        }
+        reach.by_mutant.entry(id).or_default().extend(tests);
+        record_reach(&[id], reach, result);
+    }
+}
+
+/// For each survivor, prints of the tests that passed with it, by test file:
+/// every test that reaches it, or it would not be one.
+fn passed_prints(
+    reach: &Reach,
+    scope: &Scope,
+    engine: &dyn Engine,
+    result: &RunResult,
+) -> HashMap<usize, Vec<u64>> {
+    let survived = |id: &usize| result.outcomes.get(id) == Some(&Outcome::Survived);
+    let alone = |id: &usize| reach.outside.contains(id) || engine.keeps_state(*id);
+    reach
+        .by_mutant
+        .iter()
+        .filter(|(id, _)| survived(id) && !alone(id))
+        .map(|(id, tests)| {
+            let groups = scope.prints().groups(tests, reach);
+            (*id, groups.iter().map(|g| g.print).collect())
+        })
+        .collect()
+}
+
+/// Of the tests that killed each mutant, the quickest.
+fn quickest_killers(
+    killers: &HashMap<usize, Vec<String>>,
+    reach: &Reach,
+) -> HashMap<usize, String> {
+    let time = |test: &&String| reach.times.get(*test).copied().unwrap_or(Duration::MAX);
+    killers
+        .iter()
+        .filter_map(|(id, tests)| Some((*id, tests.iter().min_by_key(time)?.clone())))
+        .collect()
 }
 
 /// Starts the type check; a check that cannot start is said in a note.
@@ -1633,7 +1772,10 @@ fn mark_untested(files: &[FileMutants], result: &mut RunResult, step: Untested) 
 
 /// The repository files of each mutant's killing tests; empty when a
 /// killing test's file is not known, so the cache relies on every test.
-fn killer_files(killers: HashMap<usize, Vec<String>>, reach: &Reach) -> cache::KilledBy {
+fn killer_files(
+    killers: HashMap<usize, Vec<String>>,
+    reach: &Reach,
+) -> HashMap<usize, Vec<String>> {
     killers
         .into_iter()
         .map(|(id, tests)| {
@@ -2064,7 +2206,8 @@ const ONE_MORE_PACK: Duration = Duration::from_millis(500);
 
 /// Up to `count` tests per mutant that it has not `tried`: the cheapest,
 /// where a test costs its time plus one more run for every mutant it already
-/// carries (each one needs a pack of its own).
+/// carries (each one needs a pack of its own). The test that killed the mutant
+/// in an earlier run goes before them.
 fn next_tests(
     mutants: &[usize],
     reach: &Reach,
@@ -2095,7 +2238,8 @@ fn next_tests(
                 Duration::ZERO
             };
             let again = reach.again.get(*t).copied().unwrap_or(ONE_MORE_PACK);
-            time + alone + again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0)
+            let more = again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0);
+            (reach.first.get(&id) != Some(*t), time + alone + more)
         });
         tests.truncate(count);
         for test in &tests {
@@ -3085,6 +3229,54 @@ mod tests {
             .again
             .insert("Quick".into(), Duration::from_millis(400));
         assert_eq!(on_quick(&reach), 2);
+    }
+
+    #[test]
+    fn a_mutant_tries_the_test_that_killed_it_before_quicker_ones() {
+        let mut reach = timed_reach(&[(1, &["quick", "slow"]), (2, &["quick", "slow"])]);
+        reach.times.insert("slow".into(), Duration::from_secs(9));
+        reach.first.insert(2, "slow".into());
+        // A test that is gone changes nothing.
+        reach.first.insert(1, "removed".into());
+        let next = next_tests(&[1, 2], &reach, &HashMap::new(), 1);
+        assert_eq!(next.by_mutant[&1], set(&["quick"]));
+        assert_eq!(next.by_mutant[&2], set(&["slow"]));
+    }
+
+    #[test]
+    fn a_survivor_skips_only_the_tests_that_passed_and_did_not_change() {
+        let file = |path: &str, text: &str| evidence::TestSource {
+            path: path.into(),
+            content: text.as_bytes().to_vec(),
+        };
+        let prints = |b: &str| {
+            let files = vec![file("A.cs", "[Fact] a"), file("B.cs", b)];
+            evidence::Prints::new(sandbox::Kind::CSharp, files, &[])
+        };
+        let all: &[&str] = &["a", "b"];
+        let mut before = reach(&[(1, all), (2, all), (3, all), (4, all), (5, &["a"])]);
+        for (test, path) in [("a", "A.cs"), ("b", "B.cs")] {
+            before.files.insert(test.into(), vec![path.into()]);
+        }
+        before.outside.insert(3);
+        let seen = prints("[Fact] b");
+        let passed: HashMap<usize, Vec<u64>> = [1, 3, 4, 5]
+            .map(|id| {
+                let groups = seen.groups(&before.by_mutant[&id], &before);
+                (id, groups.iter().map(|g| g.print).collect())
+            })
+            .into();
+        let mut after = before.clone();
+        let changed = prints("[Fact] b2");
+        let skipped = after.leave_out_passed(&passed, &changed, |id| id == 4);
+        assert_eq!(skipped, HashMap::from([(1, set(&["a"])), (5, set(&["a"]))]));
+        assert_eq!(after.by_mutant[&1], set(&["b"]));
+        assert!(after.by_mutant[&5].is_empty(), "no other test");
+        // Never a survivor, reached outside any test, and one that depends
+        // on what else ran.
+        for id in [2, 3, 4] {
+            assert_eq!(after.by_mutant[&id], set(all));
+        }
     }
 
     #[test]

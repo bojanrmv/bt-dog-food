@@ -61,6 +61,17 @@ fn guard_mutants_are_killed(report: &Value) {
     }
 }
 
+/// Every mutant's outcome, without the one whose test is whichever runs first
+/// in its process: its verdict is not the same in every run.
+fn verdicts(report: &Value) -> Vec<(&Value, &Value)> {
+    let functions = report["functions"].as_array().unwrap().iter();
+    functions
+        .filter(|f| f["name"] != "Catalog.Build")
+        .flat_map(|f| f["mutants"].as_array().unwrap())
+        .map(|m| (&m["mutant"], &m["outcome"]))
+        .collect()
+}
+
 fn sandbox(report: &Value) -> PathBuf {
     PathBuf::from(report["sandboxes"][0].as_str().unwrap())
 }
@@ -463,7 +474,10 @@ fn mutation_runs_on_a_dotnet_solution() {
     let shipping = root.join("tests/Shop.Tests/ShippingTests.cs");
     let text = std::fs::read_to_string(&shipping).unwrap();
     std::fs::write(&shipping, text + "\n// changed\n").unwrap();
-    let (_, changed) = run(root, &["--exclude-test-project", EXCLUDE_ACCEPTANCE]);
+    let output = dgf(root, &["--exclude-test-project", EXCLUDE_ACCEPTANCE])
+        .output()
+        .unwrap();
+    let changed = common::report(&output);
     assert_eq!(
         mutant(
             &changed,
@@ -483,6 +497,10 @@ fn mutation_runs_on_a_dotnet_solution() {
         outcome(&changed, "Pricing.IsActive", 35, "<= -> <"),
         "survived"
     );
+    // They skip the tests they passed that did not change, and end the same.
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("skip the tests they passed"), "{said}");
+    assert_eq!(verdicts(&changed), verdicts(&rerun));
 
     // A branch that only changes a test brings back the functions it reaches.
     let listed = listing(root, &["--changes", "--base", "HEAD"]);
