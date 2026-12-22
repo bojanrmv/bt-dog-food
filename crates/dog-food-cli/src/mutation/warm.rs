@@ -37,10 +37,19 @@ const STOPPING: Duration = Duration::from_secs(15);
 /// for something that will not come (it failed in a way that keeps it alive).
 const IDLE_START: Duration = Duration::from_secs(120);
 
+/// What a test runner can do with dgf's own runner in it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Can {
+    /// Repeat a test, with another mutant on each time.
+    pub repeat: bool,
+    /// Load a test file several times in one run, each in a process of its own.
+    pub copy: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
-    /// The test runner started; whether it can repeat tests with dgf's runner.
-    Init(bool),
+    /// The test runner started; what it can do with dgf's runner.
+    Init(Can),
     /// A run ended; whether anything in it failed.
     Done(bool),
     /// It cannot serve, with the reason.
@@ -53,7 +62,10 @@ fn parse(line: &str) -> Option<Line> {
     if let Some(rest) = line.strip_prefix(MARK) {
         let (word, text) = rest.split_once('\t').unwrap_or((rest, ""));
         return match word {
-            "init" => Some(Line::Init(text.trim() == "1")),
+            "init" => Some(Line::Init(Can {
+                repeat: text.starts_with('1'),
+                copy: text.trim_end().ends_with("\t1"),
+            })),
             "done" => Some(Line::Done(text.trim() == "1")),
             "refused" => Some(Line::Refused(text.trim().to_string())),
             _ => None,
@@ -87,8 +99,8 @@ pub struct WarmRun<'a> {
     /// Test files relative to the runner's root; none means all of them.
     pub files: &'a [String],
     pub env: &'a [(&'a str, String)],
-    /// Whether it tries many mutants per test, with dgf's own runner.
-    pub attempts: bool,
+    /// Whether it runs with dgf's own runner.
+    pub own: bool,
     pub report: &'a Path,
     pub log: &'a Path,
     /// Its output folder.
@@ -112,8 +124,7 @@ pub struct Warm {
     input: Option<ChildStdin>,
     lines: Receiver<Line>,
     control: PathBuf,
-    /// It can repeat tests, with another mutant on each time.
-    pub repeats: bool,
+    pub can: Can,
     /// It could not be stopped from the outside and has to go.
     pub stuck: bool,
 }
@@ -184,7 +195,7 @@ impl Warm {
             input,
             lines,
             control,
-            repeats: false,
+            can: Can::default(),
             stuck: false,
         };
         warm.first_run(limit, &log)
@@ -194,7 +205,7 @@ impl Warm {
     fn first_run(mut self, limit: Duration, log: &Path) -> Started {
         loop {
             match self.wait(limit, true) {
-                Waited::Line(Line::Init(repeats)) => self.repeats = repeats,
+                Waited::Line(Line::Init(can)) => self.can = can,
                 Waited::Line(Line::Done(failed)) => {
                     let status = if failed {
                         TestRun::Failed
@@ -224,7 +235,7 @@ impl Warm {
             "files": run.files,
             "report": run.report,
             "log": run.log,
-            "attempts": run.attempts,
+            "own": run.own,
         });
         let input = self.input.as_mut().ok_or("its input is closed")?;
         writeln!(input, "{request}")
@@ -433,8 +444,10 @@ mod tests {
 
     #[test]
     fn the_servers_lines_are_told_from_the_runners_output() {
-        assert_eq!(parse("\u{1}dgf\tinit"), Some(Line::Init(false)));
-        assert_eq!(parse("\u{1}dgf\tinit\t1"), Some(Line::Init(true)));
+        let init = |repeat, copy| Some(Line::Init(Can { repeat, copy }));
+        assert_eq!(parse("\u{1}dgf\tinit"), init(false, false));
+        assert_eq!(parse("\u{1}dgf\tinit\t1\t0"), init(true, false));
+        assert_eq!(parse("\u{1}dgf\tinit\t1\t1"), init(true, true));
         assert_eq!(parse("\u{1}dgf\tdone\t1"), Some(Line::Done(true)));
         assert_eq!(parse("\u{1}dgf\tdone\t0"), Some(Line::Done(false)));
         assert_eq!(
@@ -602,7 +615,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                 free: &Cell::default(),
                 files: &[],
                 env: &[],
-                attempts: false,
+                own: false,
                 report: &report,
                 log: &log,
                 folder: self.folder.path(),
@@ -631,7 +644,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                     free: &Cell::default(),
                     files: &files,
                     env: &[("WANTED", wanted.to_string())],
-                    attempts: false,
+                    own: false,
                     report: &report,
                     log: &log,
                     folder: self.folder.path(),
