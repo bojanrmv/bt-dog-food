@@ -14,6 +14,7 @@ Faster:
 - `dgf mutate --run` with Vitest 3 or later: survivors are confirmed side by side, one run for many of them, where each had a run of its own after the other. Each still has its test files in processes of their own. Packages with `isolate: false` or several Vitest projects keep a run per survivor.
 - `dgf mutate --run` after a change to a test file: a survivor runs only with the tests that are new or changed, where it ran with every test again. A change to a helper, a fixture or a data file of the tests still counts for all of them. A mutant whose killing test changed tries that test first. `--rerun-survivors` and `--no-cache` run every test, as before.
 - `dgf mutate --run` on C#: a mutant that makes its test hang no longer holds back the mutants it shares a test run with, and runs alone while the others go on. One hung mutant among eight: 8 s where it took 13 s.
+- `dgf mutate --run` on C# with xUnit v2: a test that a mutant fails is checked without the mutant in the same class and collection fixtures. They were built once more for that, which took longer than the tests where a fixture starts a host or a database.
 - `dgf mutate --run` on C# with a test filter on categories, traits or other properties (`Category!=Slow`): the run that finds which tests reach which mutants is split over several workers, as it was only without such a filter.
 
 Fixed:
