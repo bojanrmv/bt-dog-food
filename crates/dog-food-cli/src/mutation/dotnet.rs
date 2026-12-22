@@ -16,10 +16,10 @@ use dog_food_core::mutate::{members_with_changing_statics, static_fills};
 use super::exec::{self, fresh_folder, write_plan, Located};
 use super::projects::TestProject;
 use super::sandbox::FileMutants;
-use super::worker::{Pool, Reply, Report, Target, Worker};
+use super::worker::{Pool, Quiet, Reply, Report, Target, Worker};
 use super::{
-    check_baseline, failing_tests, progress, Budget, BuildError, Engine, Pack, PackRun, Reach,
-    Round, SoloRun, TestResults, TestRun,
+    check_baseline, failing_tests, progress, Budget, BuildError, Engine, Heard, Pack, PackRun,
+    Reach, Round, SoloRun, TestResults, TestRun,
 };
 use crate::discover::absolute;
 
@@ -198,7 +198,18 @@ impl Dotnet {
         let ran: Vec<Result<ProjectRun, String>> = if parallel {
             runs.par_iter().enumerate().map(one).collect()
         } else {
-            runs.iter().enumerate().map(one).collect()
+            let last = runs.len().saturating_sub(1);
+            let told = |run: (usize, &(&Project, Option<String>))| {
+                let more = run.0 < last;
+                let ran = one(run);
+                if let (true, Ask::Plan(_, _, Some(heard)), Ok(((_, results), ..))) =
+                    (more, ask, &ran)
+                {
+                    heard(results.clone().into_test_results(), Quiet::default());
+                }
+                ran
+            };
+            runs.iter().enumerate().map(told).collect()
         };
         let mut status = TestRun::Passed;
         let mut results = Results::default();
@@ -268,9 +279,33 @@ impl Dotnet {
         } else {
             limit + self.warmup_of(&project.assembly) * 2
         };
-        let reply = worker.request(&request, limit);
+        let reply = worker.request_telling(&request, limit, &|report, quiet| match ask {
+            Ask::Plan(_, _, Some(heard)) => {
+                heard(self.so_far(project, report, folder, index), quiet)
+            }
+            _ => true,
+        });
         let fresh = matches!(ask, Ask::Fresh(..));
         Ok(self.finish(project, target, worker, reply, fresh, ask, folder, index))
+    }
+
+    /// What a planned run reported while it still runs.
+    fn so_far(
+        &self,
+        project: &Project,
+        report: &Report,
+        folder: &Path,
+        index: usize,
+    ) -> TestResults {
+        let mut results = self.results(project, report.clone(), true);
+        results.running = report.running.clone();
+        let noted = noted_in(folder, index);
+        results.activated.extend(noted.activated);
+        results.endless.extend(noted.endless);
+        TestResults {
+            checking: report.failed.clone(),
+            ..results.into_test_results()
+        }
     }
 
     /// Runs the baseline of `project` in batches of whole test classes, in as
@@ -1037,13 +1072,24 @@ impl Engine for Dotnet {
         limit: Duration,
         tag: &str,
     ) -> Result<PackRun, String> {
+        self.pack_telling(pack, reach, limit, tag, &|_, _| true)
+    }
+
+    fn pack_telling(
+        &self,
+        pack: &Pack,
+        reach: &Reach,
+        limit: Duration,
+        tag: &str,
+        heard: &Heard,
+    ) -> Result<PackRun, String> {
         let folder = fresh_folder(&self.sandbox, tag)?;
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
         let runs = self.runs_for(Some(&tests), reach);
         let grouped = by_project(&pack.plan, reach);
         let (status, results) = self.run(
             &runs,
-            Ask::Plan(&grouped, &reach.hits),
+            Ask::Plan(&grouped, &reach.hits, Some(heard)),
             limit,
             &folder,
             false,
@@ -1089,7 +1135,7 @@ impl Engine for Dotnet {
         let grouped = by_project(&entries, reach);
         let (status, results) = self.run(
             &runs,
-            Ask::Plan(&grouped, &reach.hits),
+            Ask::Plan(&grouped, &reach.hits, None),
             limit,
             &folder,
             false,
@@ -1348,8 +1394,12 @@ enum Ask<'a> {
     /// No mutant; record which mutants each test reaches in the folder.
     Reach(&'a Path),
     /// Each planned test with its mutant, by test project, and how often
-    /// tests reach mutants.
-    Plan(&'a HashMap<String, Vec<(String, usize)>>, &'a exec::Hits),
+    /// tests reach mutants; and who hears what a slow run reported so far.
+    Plan(
+        &'a HashMap<String, Vec<(String, usize)>>,
+        &'a exec::Hits,
+        Option<&'a Heard<'a>>,
+    ),
     /// One mutant on from the start, in a new process: a mutant reached
     /// outside any test, or one a warm process cannot be trusted on. The
     /// tests to run, by test project, in order; a worker stops at the first
@@ -1636,7 +1686,7 @@ fn request_for(
     index: usize,
     check: bool,
 ) -> Result<String, String> {
-    if let Ask::Plan(by_project, hits) = ask {
+    if let Ask::Plan(by_project, hits, _) = ask {
         let plan = folder.join(format!("plan-{index}.txt"));
         write_plan(
             &plan,
@@ -1905,7 +1955,7 @@ fn runtimes_in(listing: &str) -> Vec<u32> {
 /// is a Microsoft.Testing.Platform test application; `None` for a project
 /// with several target frameworks, which has no TargetPath.
 /// What a run reported: every test's result, its assembly and its file.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Results {
     outcome: HashMap<String, bool>,
     home: HashMap<String, String>,
