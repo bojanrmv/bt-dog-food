@@ -322,10 +322,75 @@ namespace DogFood.Mutation
             return Check(original, id3, mutated3);
         }
 
+        public static bool Check(bool original, int id1, bool mutated1, int id2, bool mutated2, int id3, bool mutated3, int id4, bool mutated4)
+        {
+            Check(original, id1, mutated1, id2, mutated2);
+            return Check(original, id3, mutated3, id4, mutated4);
+        }
+
+        /// The left side of `left ?? right`, whose mutant is `left` alone: another value only where it is null.
+        public static T Filled<T>(T left, int id)
+        {
+            Checked(id, left == null);
+            return left;
+        }
+
+        /// The conditions this thread is working out whose mutants skip them. An
+        /// exception in one is a change: with the mutant there is none.
+        [System.ThreadStatic]
+        private static System.Collections.Generic.List<int[]> entered;
+        private static int watching;
+
+        /// Before a condition whose mutants `first` and `last` skip it; always true.
+        public static bool Enter(int first, int last)
+        {
+            if (!Probing)
+            {
+                return true;
+            }
+            if (System.Threading.Interlocked.Exchange(ref watching, 1) == 0)
+            {
+                System.AppDomain.CurrentDomain.FirstChanceException += (sender, thrown) => Threw();
+            }
+            entered = entered ?? new System.Collections.Generic.List<int[]>();
+            entered.Add(new[] { first, last });
+            return true;
+        }
+
+        /// After the condition, with its value.
+        public static bool Exit(int first, bool value)
+        {
+            var at = entered == null ? -1 : entered.FindLastIndex(ids => ids[0] == first);
+            if (at >= 0)
+            {
+                entered.RemoveRange(at, entered.Count - at);
+            }
+            return value;
+        }
+
+        private static void Threw()
+        {
+            var open = entered;
+            if (open == null || open.Count == 0)
+            {
+                return;
+            }
+            entered = null;
+            foreach (var ids in open)
+            {
+                Checked(ids[0], true);
+                Checked(ids[1], true);
+            }
+        }
+
         private static readonly string CheckedName = "checked-" + System.Guid.NewGuid().ToString("N") + ".txt";
 
         private static void Checked(int id, bool changed)
         {
+            if (!Probing)
+            {
+                return;
+            }
             var test = RunningTest();
             var folder = ReachFolder();
             if (folder != null && HitsOf(test).Checks.TryAdd(changed ? -id - 1 : id, true))

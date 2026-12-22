@@ -576,14 +576,6 @@ pub fn schemata_probed(
     probe: &str,
 ) -> String {
     let tables = switched_tables(source, mutants);
-    let mut sites: Vec<(usize, usize)> = mutants
-        .iter()
-        .map(|m| (m.site_start, m.site_end))
-        .filter(|&(start, _)| !tables.values().any(|t| t.declaration.contains(&start)))
-        .chain(tables.keys().copied())
-        .collect();
-    sites.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
-    sites.dedup();
     let blank = without_comments(source, Language::CSharp);
     let rewrite = Rewrite {
         source,
@@ -597,6 +589,21 @@ pub fn schemata_probed(
         pins: HashMap::new(),
         tables,
     };
+    let in_table = |&(start, _): &(usize, usize)| {
+        rewrite
+            .tables
+            .values()
+            .any(|t| t.declaration.contains(&start))
+    };
+    let mut sites: Vec<(usize, usize)> = mutants
+        .iter()
+        .flat_map(|m| [Some((m.site_start, m.site_end)), rewrite.probe_site(m)])
+        .flatten()
+        .filter(|site| !in_table(site))
+        .chain(rewrite.tables.keys().copied())
+        .collect();
+    sites.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+    sites.dedup();
     rewrite.render(0, source.len(), &sites)
 }
 
@@ -620,7 +627,7 @@ fn switched_tables(source: &str, mutants: &[&Mutant]) -> HashMap<(usize, usize),
 }
 
 /// Most mutants one `Check` call compares.
-const PROBED: usize = 3;
+const PROBED: usize = 4;
 
 /// [`schemata`] for a TypeScript file (not JavaScript): the mutated branch
 /// of a `?:` switch is `(mutated) as never`, so the switch has the
@@ -1064,13 +1071,28 @@ impl Rewrite<'_> {
     /// probed mutants worked out next to it in a run without mutants.
     fn probed(&self, class: &str, start: usize, end: usize, text: String) -> String {
         let probed: Vec<&&Mutant> = self
-            .at(start, end)
-            .filter(|m| checkable(m))
+            .mutants
+            .iter()
+            .filter(|m| self.probe_site(m) == Some((start, end)))
             .take(PROBED)
             .collect();
         if probed.is_empty() || self.at(start, end).any(|m| m.prefix.is_some()) {
             return text;
         }
+        if let [one] = probed.as_slice() {
+            if one.mutator == "nullcoalescing" {
+                return once(
+                    class,
+                    &format!("{class}.Filled(({text}), {})", one.id),
+                    &text,
+                );
+            }
+        }
+        let original = watched(class, &probed, &text);
+        let guard = match text.contains('\n') {
+            true => format!("{class}.Probing && "),
+            false => String::new(),
+        };
         let compared: String = probed
             .iter()
             .map(|m| {
@@ -1080,10 +1102,32 @@ impl Rewrite<'_> {
                     m.replacement,
                     &self.blank[m.end_byte..end]
                 );
-                format!(", {}, ({})", m.id, copy.replace(['\r', '\n'], " "))
+                format!(", {}, {guard}({})", m.id, copy.replace(['\r', '\n'], " "))
             })
             .collect();
-        format!("({class}.Probing ? {class}.Check(({text}){compared}) : ({text}))")
+        once(
+            class,
+            &format!("{class}.Check({original}{compared})"),
+            &text,
+        )
+    }
+
+    /// Where the value of `m` is checked: its site, the condition of a `?:`,
+    /// or the left side of a `??`.
+    fn probe_site(&self, m: &Mutant) -> Option<(usize, usize)> {
+        if !m.probe {
+            return None;
+        }
+        match m.mutator {
+            "conditional" => Some((m.start_byte, m.end_byte)),
+            "nullcoalescing" => {
+                let end = m.start_byte + m.replacement.len();
+                let rest = self.source.get(end..)?;
+                let left = rest.trim_start().starts_with("??");
+                left.then_some((m.start_byte, end))
+            }
+            _ => checkable(m).then_some((m.site_start, m.site_end)),
+        }
     }
 
     /// The copy on the lines it takes: one, or, for a multi-line C# copy,
@@ -1239,6 +1283,31 @@ impl Rewrite<'_> {
             None => self.copied(m, start, end, &switch, &text),
         }
     }
+}
+
+/// `checked` in a run that records reach, else `text`. Text on several
+/// lines is written once, or the lines below would get other numbers.
+fn once(class: &str, checked: &str, text: &str) -> String {
+    match text.contains('\n') {
+        true => checked.to_string(),
+        false => format!("({class}.Probing ? {checked} : ({text}))"),
+    }
+}
+
+/// The original `text`, watched for an exception where one of `probed` leaves
+/// out evaluating it: such a mutant changes that.
+fn watched(class: &str, probed: &[&&Mutant], text: &str) -> String {
+    let mut skipping = probed.iter().filter(|m| skips(m)).map(|m| m.id);
+    let Some(first) = skipping.next() else {
+        return format!("({text})");
+    };
+    let last = skipping.next_back().unwrap_or(first);
+    format!("{class}.Exit({first}, {class}.Enter({first}, {last}) & ({text}))")
+}
+
+/// Whether the mutant leaves out evaluating the expression it replaces.
+fn skips(m: &Mutant) -> bool {
+    matches!(m.mutator, "condition" | "conditional")
 }
 
 /// A mutant whose value its site can work out next to the original's.
@@ -1452,8 +1521,10 @@ class K {
         assert_eq!(probed("relational", ">=", 4), [false, false]);
         // A lambda may be an expression tree.
         assert_eq!(probed("relational", "<", 5), [false, false]);
-        // An `if` that becomes `false`, whatever the condition holds.
-        assert_eq!(probed("condition", "Count() >= a", 4), [true]);
+        // An `if` that becomes `false` leaves out a call that may do more
+        // than read.
+        assert_eq!(probed("condition", "Count() >= a", 4), [false]);
+        assert_eq!(probed("condition", "a > xs.Length", 3), [true]);
 
         let chosen: Vec<&Mutant> = found.mutants.iter().filter(|m| m.line == 3).collect();
         let switched = schemata_probed(src, &chosen, &|id| format!("S({id})"), "P");
@@ -1461,13 +1532,94 @@ class K {
         // condition mutant and both comparisons, and the original is
         // evaluated in one arm only. Negation always changes the value.
         assert!(
-            switched.contains("(P.Probing ? P.Check((a > xs.Length), 0, (false), 2, (a < xs.Length), 3, (a >= xs.Length)) : (a > xs.Length))"),
+            switched.contains("(P.Probing ? P.Check(P.Exit(0, P.Enter(0, 0) & (a > xs.Length)), 0, (false), 2, (a < xs.Length), 3, (a >= xs.Length)) : (a > xs.Length))"),
             "{switched}"
         );
         // Without a probe class, nothing changes.
         assert!(
             !schemata(src, Language::CSharp, &chosen, &|id| format!("S({id})")).contains("Probing")
         );
+    }
+
+    /// The body `line` of a C# method with every mutant switched in, and the
+    /// mutators probed there.
+    fn probed_line(line: &str) -> (String, Vec<&'static str>) {
+        let src = format!("class C {{\n    object M(int a, bool on, bool off, string s, C c, int? n) {{\n        {line}\n        return null;\n    }}\n}}\n");
+        let found = mutate(&src, Language::CSharp, &Settings::default()).unwrap();
+        let chosen: Vec<&Mutant> = found.mutants.iter().filter(|m| !m.statement).collect();
+        let text = schemata_probed(&src, &chosen, &|id| format!("S({id})"), "P");
+        let tree = crate::parse(&text, Language::CSharp, "test").unwrap();
+        assert!(!tree.root_node().has_error(), "{text}");
+        let probed = chosen.iter().filter(|m| m.probe).map(|m| m.mutator);
+        (text.clone(), probed.collect())
+    }
+
+    #[test]
+    fn a_condition_is_probed_only_where_it_just_reads() {
+        for (line, probed) in [
+            ("if (string.IsNullOrEmpty(s)) { a = 1; }", true),
+            ("if (c.Items.Any(x => x.Id == a)) { a = 1; }", true),
+            (
+                "if (c is null || c.Name is \"x\" or \"y\") { a = 1; }",
+                true,
+            ),
+            ("if (c.Prices[s] == a) { a = 1; }", true),
+            ("if (!c.Seen.Add(a)) { a = 1; }", false),
+            ("if (int.Parse(s) == a) { a = 1; }", false),
+            ("if (Any()) { a = 1; }", false),
+            ("if (a++ == 1) { a = 1; }", false),
+            ("if (c.Items.Any(x => c.Seen.Add(x))) { a = 1; }", false),
+        ] {
+            assert_eq!(probed_line(line).1.contains(&"condition"), probed, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_condition_of_a_choice_is_probed_where_it_is() {
+        let (text, probed) = probed_line("return s.Contains(\"b\") ? a : 2;");
+        assert_eq!(probed, ["conditional", "conditional"]);
+        assert!(
+            text.contains(": ((P.Probing ? P.Check(P.Exit(0, P.Enter(0, 1) & (s.Contains("),
+            "{text}"
+        );
+        assert!(text.contains(", 0, (true), 1, (false))"), "{text}");
+        assert!(probed_line("return Make() ? a : 2;").1.is_empty());
+    }
+
+    #[test]
+    fn a_null_check_is_probed_on_its_left_side() {
+        let (text, probed) = probed_line("return Find(s) ?? c.Name;");
+        assert_eq!(probed, ["nullcoalescing"]);
+        assert!(
+            text.contains("(P.Probing ? P.Filled((Find(s)), 2) : (Find(s))) ?? c.Name"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn and_and_or_are_probed_where_the_right_side_cannot_throw() {
+        let logical = |line| probed_line(line).1.contains(&"logical");
+        assert!(logical("return on && !off;"));
+        assert!(logical("return on || a > 3;"));
+        assert!(!logical("return s != null && s.Length > 3;"));
+        assert!(!logical("return HasValue && Value;"));
+        assert!(!logical("return on && 6 / a == 2;"));
+        assert!(!logical("return Ready() && on;"));
+    }
+
+    #[test]
+    fn a_probed_expression_on_several_lines_is_written_once() {
+        let src = "class C {\n    int M(int a, int b) {\n        if (a >\n            b) { return 1; }\n        return 0;\n    }\n}\n";
+        let found = mutate(src, Language::CSharp, &Settings::default()).unwrap();
+        let chosen: Vec<&Mutant> = found
+            .mutants
+            .iter()
+            .filter(|m| m.line == 3 && !m.multiline)
+            .collect();
+        assert!(chosen.iter().any(|m| m.probe));
+        let text = schemata_probed(src, &chosen, &|id| format!("S({id})"), "P");
+        assert_eq!(text.lines().count(), src.lines().count(), "{text}");
+        assert!(text.contains(", 0, P.Probing && (false)"), "{text}");
     }
 
     #[test]
