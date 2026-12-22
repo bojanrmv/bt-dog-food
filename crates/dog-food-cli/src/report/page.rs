@@ -9,8 +9,9 @@ pub const DATA_SLOT: &str = "/*DGF_DATA*/null";
 
 pub fn page(template: &str, data: &serde_json::Value) -> String {
     let data = serde_json::to_string(data).expect("report serializes");
-    // `</script>` inside a function name or path would end the script early.
-    let data = data.replace("</", r"<\/");
+    // In a function name or path, `</script>` would end the script early and
+    // `<!--<script>` would keep it from ending.
+    let data = data.replace('<', r"\u003c");
     // Data goes in last, so text inside it is never mistaken for a slot.
     template
         .replacen(STYLE_SLOT, STYLE, 1)
@@ -54,11 +55,11 @@ pub(crate) mod tests {
         let template = "<style>/*DGF_STYLE*/</style><script>/*DGF_COMMON*/\nconst D = /*DGF_DATA*/null;</script>";
         let page = page(
             template,
-            &serde_json::json!({ "name": "</script>/*DGF_STYLE*/" }),
+            &serde_json::json!({ "name": "<!--<script></script>/*DGF_STYLE*/" }),
         );
         assert!(page.contains(":root"));
         assert!(page.contains("function niceTicks"));
-        assert!(page.contains(r#"{"name":"<\/script>/*DGF_STYLE*/"}"#));
+        assert!(page.contains(r#"{"name":"\u003c!--\u003cscript>\u003c/script>/*DGF_STYLE*/"}"#));
         assert_eq!(page.matches("</script>").count(), 1);
     }
 }

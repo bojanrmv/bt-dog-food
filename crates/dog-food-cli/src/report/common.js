@@ -40,9 +40,31 @@ function verdictCard(state, title, text) {
 
 /* [value, unit, label, class] tiles. */
 function kpiStrip(items) {
-  $("kpis").style.gridTemplateColumns = `repeat(${items.length}, minmax(0, 1fr))`;
+  $("kpis").style.setProperty("--columns", items.length);
   $("kpis").innerHTML = items.map(([v, unit, label, cls]) =>
     `<div class="kpi ${cls || ""}"><span class="v">${v}<small>${unit || ""}</small></span><span class="k">${label}</span></div>`).join("");
+}
+
+/* A table body filled 100 rows at a time, with a button for the next ones. Returns what shows a new list. */
+function pagedRows(id, row, empty) {
+  const page = 100, body = $(id), more = document.createElement("button");
+  more.type = "button";
+  more.className = "ghost more";
+  body.closest(".table-wrap").after(more);
+  let list = [], shown = 0;
+  const next = () => {
+    body.insertAdjacentHTML("beforeend", list.slice(shown, shown + page).map(row).join(""));
+    shown = Math.min(shown + page, list.length);
+    more.hidden = shown === list.length;
+    more.textContent = `Show ${Math.min(page, list.length - shown)} more (${(list.length - shown).toLocaleString()} left)`;
+  };
+  more.addEventListener("click", next);
+  return items => {
+    list = items;
+    shown = 0;
+    body.innerHTML = items.length ? "" : empty;
+    next();
+  };
 }
 
 (function themeSwitch() {

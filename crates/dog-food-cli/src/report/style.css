@@ -97,7 +97,7 @@ h1 { font-size: clamp(2rem, 5vw, 3.1rem); font-weight: 800; letter-spacing: -0.0
 main { display: flex; flex-direction: column; gap: 22px; padding-block: 26px 56px; }
 
 /* Numbers */
-.kpis { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: var(--shadow); }
+.kpis { display: grid; grid-template-columns: repeat(var(--columns, 7), minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: var(--shadow); }
 .kpi { background: var(--surface); padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .kpi .v { font: 800 1.6rem/1.15 var(--display); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .kpi .v small { font-size: 0.85rem; font-weight: 600; color: var(--faint); margin-left: 2px; }
@@ -108,6 +108,7 @@ main { display: flex; flex-direction: column; gap: 22px; padding-block: 26px 56p
 @media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Cards */
+[hidden] { display: none !important; }
 .grid2 { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 22px; }
 @media (max-width: 900px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px; min-width: 0; }

@@ -256,7 +256,8 @@ const statusOf = (c) => (decision(c.id) || {}).status || "";
 function decide(c, status, note) {
   const old = decision(c.id) || {};
   const next = { status: status ?? old.status ?? "", note: note ?? old.note ?? "", at: new Date().toISOString() };
-  if (!next.status && !next.note) delete local[c.id];
+  // An empty entry stays when the report has a decision of its own: it says that one was cleared.
+  if (!next.status && !next.note && !(DATA.decisions || {})[c.id]) delete local[c.id];
   else local[c.id] = next;
   writeLocal(local);
   renderNumbers();
