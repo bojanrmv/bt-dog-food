@@ -46,9 +46,10 @@ function __dgfHit(s: any, test: string, id: number): void {
     }
   }
   if (++s.count > s.limits.get(test)) {
-    if (!s.on.has(test)) {
-      s.on.add(test);
-      s.fs.appendFileSync(s.activated, test + "\t" + id + "\tendless\n");
+    const stopped = test + "\t" + id + "\tendless";
+    if (!s.on.has(stopped)) {
+      s.on.add(stopped);
+      s.fs.appendFileSync(s.activated, stopped + "\n");
     }
     throw new Error("dog-food stopped a loop that this mutant made endless");
   }
@@ -63,7 +64,9 @@ function __dgfLoad(g: any): any {
     if (env.DGF_PIDS) fs.appendFileSync(env.DGF_PIDS, g.process.pid + "\n");
   }
   let plan: Map<string, number> | undefined;
-  const limits = new Map<string, number>();
+  // dog-food's own runner changes the test's mutant as it repeats the test.
+  const limits: Map<string, number> = env.DGF_ATTEMPTS ? g.__dgfLimits : new Map();
+  if (env.DGF_ATTEMPTS) plan = g.__dgfPlan;
   if (env.DGF_PLAN && fs) {
     plan = new Map<string, number>();
     for (const line of String(fs.readFileSync(env.DGF_PLAN, "utf8")).split("\n")) {

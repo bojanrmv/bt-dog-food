@@ -2,7 +2,8 @@
 // reporter that keeps the test runner alive after its first run and runs test
 // files on request, so that a run does not pay for a new `ng test` build.
 //
-// stdin: one JSON line per run, {"files": [...], "report": path, "log": path};
+// stdin: one JSON line per run, {"files": [...], "report": path, "log": path,
+// "attempts": whether it tries many mutants per test, with dgf's runner};
 // it ends when stdin closes, so it never outlives dgf.
 // stdout: lines starting with \x01dgf, the rest is the runner's own output.
 import { existsSync, writeFileSync } from 'node:fs';
@@ -121,6 +122,18 @@ async function narrow(vitest, mutated) {
   return [count, files(all).length];
 }
 
+// Whether dgf's runner can take over from Vitest's: before Vitest 3, mocks are
+// not reset when a test repeats.
+function canRepeat({ version, projects }) {
+  const config = (project) => project.config ?? {};
+  return (
+    Boolean(process.env.DGF_RUNNER) &&
+    Number.parseInt(version, 10) >= 3 &&
+    projects?.length > 0 &&
+    projects.every((project) => !config(project).runner && !config(project).browser?.enabled)
+  );
+}
+
 export default class DgfServer {
   async onInit(vitest) {
     this.vitest = vitest;
@@ -134,7 +147,8 @@ export default class DgfServer {
     const jobs = Number(process.env.DGF_JOBS);
     if (jobs > 0) vitest.config.maxWorkers = jobs;
     this.narrowed = await narrow(vitest, JSON.parse(process.env.DGF_MUTATED || '[]')).catch(() => undefined);
-    say('init');
+    this.repeats = canRepeat(vitest);
+    say('init', this.repeats ? 1 : 0);
   }
 
   onTestRunEnd(modules, errors, reason) {
@@ -156,7 +170,10 @@ export default class DgfServer {
     const known = await this.vitest.globTestSpecifications();
     const specs = known.map((spec) => ({ spec, file: forward(spec.moduleId) }));
     for await (const line of createInterface({ input: process.stdin })) {
-      const { files, report, log } = JSON.parse(line);
+      const { files, report, log, attempts } = JSON.parse(line);
+      if (this.repeats) {
+        for (const project of this.vitest.projects) project.config.runner = attempts ? process.env.DGF_RUNNER : undefined;
+      }
       this.report = report;
       this.log = log;
       const wanted = files.map((file) => `/${forward(file)}`);

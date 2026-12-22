@@ -14,6 +14,7 @@
 //! Results are cached per mutant (`cache`). A time budget stops the run
 //! cleanly: what was tested is kept, the rest is reported as untested.
 
+mod attempts;
 mod build;
 pub mod cache;
 mod check;
@@ -427,12 +428,16 @@ fn check_baseline(
     Ok(())
 }
 
-/// Mutants that share one test run: each test carries at most one mutant.
+/// Mutants that share one test run: each test carries at most one mutant,
+/// unless the runner repeats tests ([`attempts`]).
 #[derive(Debug, Default)]
 pub struct Pack {
     pub plan: Vec<(String, usize)>,
     pub mutants: Vec<usize>,
-    used: HashSet<String>,
+    /// Each test, and how many of the mutants it carries.
+    used: HashMap<String, usize>,
+    /// How long the repeats of tests that carry several take.
+    repeats: Duration,
 }
 
 /// Result of one test run.
@@ -464,6 +469,9 @@ pub struct TestResults {
     /// The (test, mutant) pairs stopped because the test reached the mutant
     /// far more often than without mutants: an endless loop.
     pub endless: BTreeSet<(String, usize)>,
+    /// What came of each mutant on each test, when the run repeated tests:
+    /// `outcome` then says nothing about the planned ones.
+    pub attempts: Option<attempts::Attempts>,
     /// The run stopped at its time limit; these results are what it reported first.
     pub timed_out: bool,
     /// Tests that had started and not reported when it stopped.
@@ -495,7 +503,32 @@ impl TestResults {
     fn endless<'t>(&self, tests: impl IntoIterator<Item = &'t String>, id: usize) -> bool {
         tests
             .into_iter()
-            .any(|t| self.endless.contains(&(t.clone(), id)) && !self.polluted.contains(t))
+            .any(|t| self.endless.contains(&(t.clone(), id)) && !self.polluted(t, id))
+    }
+
+    /// Whether `test` passed with mutant `id` on, when it ended.
+    fn passed(&self, test: &str, id: usize) -> Option<bool> {
+        match &self.attempts {
+            Some(attempts) => attempts.ended.get(&(test.to_string(), id)).copied(),
+            None => self.outcome.get(test).copied(),
+        }
+    }
+
+    /// Whether the failure of `test` with mutant `id` on was not the mutant's:
+    /// where tests repeat, when the mutant never took effect.
+    fn polluted(&self, test: &str, id: usize) -> bool {
+        match &self.attempts {
+            Some(_) => !self.activated(test, id),
+            None => self.polluted.contains(test),
+        }
+    }
+
+    /// Whether the run stopped in `test` with mutant `id` on.
+    fn stopped_in(&self, test: &str, id: usize) -> bool {
+        match &self.attempts {
+            Some(attempts) => attempts.trying.contains(&(test.to_string(), id)),
+            None => !self.timed_out || self.running.contains(test),
+        }
     }
 }
 
@@ -640,6 +673,11 @@ pub trait Engine: Sync {
     fn keeps_state(&self, _mutant: usize) -> bool {
         false
     }
+    /// Whether a run can try several mutants on one test, one after the other
+    /// ([`attempts`]).
+    fn repeats_tests(&self) -> bool {
+        false
+    }
     /// Why the run tagged `tag` ended without reporting its tests, from its
     /// output.
     fn crash_reason(&self, _tag: &str) -> Option<String> {
@@ -673,6 +711,9 @@ pub trait Engine: Sync {
 /// How often a mutant goes back in the packs after a run hit its time limit
 /// in another mutant's test, before it gets a solo run.
 const CUT_SHORT: u32 = 3;
+/// The same where tests repeat: a run holds many more mutants then, and each one
+/// that never ends cuts all the others short.
+const CUT_SHORT_REPEATING: u32 = 10;
 
 /// Most tests in one pack, so a run stays short enough to repeat.
 const PACK_TESTS: usize = 200;
@@ -1761,6 +1802,9 @@ struct Resolved {
     /// mutants' tests all ran, with the ones that did and passed: they go
     /// back in the next round's packs.
     cut_short: Vec<(usize, BTreeSet<String>)>,
+    /// Tests that leave state behind when they repeat: they carry one mutant
+    /// per run from here on.
+    leaking: BTreeSet<String>,
 }
 
 /// Runs the reached mutants in packs, in rounds: most fail their quickest
@@ -1782,6 +1826,7 @@ fn packed(
     let mut fresh = BTreeSet::new();
     let mut tried: HashMap<usize, BTreeSet<String>> = HashMap::new();
     let mut cut: HashMap<usize, u32> = HashMap::new();
+    let mut single = BTreeSet::new();
     let mut open = reached.to_vec();
     let mut count = 1;
     progress(&format!(
@@ -1802,7 +1847,8 @@ fn packed(
                 round.len()
             ));
         }
-        let resolved = run_packs(engine, &round, &next, options, result, killers)?;
+        let resolved = run_packs(engine, &round, &next, &single, options, result, killers)?;
+        single.extend(resolved.leaking);
         remember_tried(&mut tried, &resolved.passed, &next);
         solo.extend(resolved.undecided);
         solo.extend(resolved.fresh.iter().copied());
@@ -1811,7 +1857,12 @@ fn packed(
         for (id, ran) in resolved.cut_short {
             let times = cut.entry(id).or_insert(0);
             *times += 1;
-            take_cut_short(id, ran, *times, &mut tried, &mut open, &mut solo);
+            if *times > most_cut_short(engine) {
+                solo.insert(id);
+                continue;
+            }
+            tried.entry(id).or_default().extend(ran);
+            open.push(id);
         }
         count *= 2;
     }
@@ -1839,22 +1890,14 @@ fn settle_survivors(
     }
 }
 
-/// A mutant whose pack timed out goes on in the next round with the tests that
-/// did run counted. Each timed-out pack gave up on the mutant whose test was
-/// running, so this ends; the limit is for a run that keeps stopping anyway.
-fn take_cut_short(
-    id: usize,
-    ran: BTreeSet<String>,
-    times: u32,
-    tried: &mut HashMap<usize, BTreeSet<String>>,
-    open: &mut Vec<usize>,
-    solo: &mut BTreeSet<usize>,
-) {
-    if times > CUT_SHORT {
-        solo.insert(id);
+/// How often a mutant whose pack was cut short goes on in the next round, with
+/// the tests that did run counted. Each timed-out pack gave up on the mutant whose
+/// test was running, so this ends; the limit is for a run that keeps stopping anyway.
+fn most_cut_short(engine: &dyn Engine) -> u32 {
+    if engine.repeats_tests() {
+        CUT_SHORT_REPEATING
     } else {
-        tried.entry(id).or_default().extend(ran);
-        open.push(id);
+        CUT_SHORT
     }
 }
 
@@ -1953,11 +1996,13 @@ fn run_packs(
     engine: &dyn Engine,
     mutants: &[usize],
     reach: &Reach,
+    single: &BTreeSet<String>,
     options: &Options,
     result: &mut RunResult,
     killers: &mut HashMap<usize, Vec<String>>,
 ) -> Result<Resolved, String> {
-    let (packs, outside) = pack(mutants, reach, PACK_TESTS);
+    let repeating = engine.repeats_tests().then_some(single);
+    let (packs, outside) = pack(mutants, reach, PACK_TESTS, repeating);
     debug!(
         "packs",
         "{} mutants in {} packs, {} to run alone (reached outside any test)",
@@ -1995,6 +2040,7 @@ fn run_packs(
                 resolved.undecided.extend(found.undecided);
                 resolved.fresh.extend(found.fresh);
                 resolved.cut_short.extend(found.cut_short);
+                resolved.leaking.extend(found.leaking);
             }
             Ok(Ran::Skipped) => debug!("packs", "p{index}: skipped, no time left"),
             Err(err) => {
@@ -2140,7 +2186,8 @@ impl<'a> Runner<'a> {
                 .map(|(i, p)| {
                     let tests: BTreeSet<String> = p.plan.iter().map(|(t, _)| t.clone()).collect();
                     self.within_budget(
-                        self.timeouts.limit(self.reach, Some(&tests)),
+                        self.timeouts.limit(self.reach, Some(&tests))
+                            + p.repeats.mul_f64(self.timeouts.factor),
                         |limit| self.engine.pack(p, self.reach, limit, &format!("p{i}")),
                         |run| run.as_ref().is_none_or(|r| r.timed_out),
                     )
@@ -2245,8 +2292,15 @@ impl<'a> Runner<'a> {
 }
 
 /// Packs mutants so that within a pack no test carries two mutants, filling
-/// the biggest mutants first. Mutants reached outside tests run solo.
-pub fn pack(mutants: &[usize], reach: &Reach, max_tests: usize) -> (Vec<Pack>, Vec<usize>) {
+/// the biggest mutants first. Mutants reached outside tests run solo. Where the
+/// runner repeats tests, `repeating` names the ones that cannot: the others may
+/// carry several mutants.
+fn pack(
+    mutants: &[usize],
+    reach: &Reach,
+    max_tests: usize,
+    repeating: Option<&BTreeSet<String>>,
+) -> (Vec<Pack>, Vec<usize>) {
     let mut ordered: Vec<usize> = mutants
         .iter()
         .copied()
@@ -2258,7 +2312,10 @@ pub fn pack(mutants: &[usize], reach: &Reach, max_tests: usize) -> (Vec<Pack>, V
         let tests = &reach.by_mutant[&id];
         let fits = |p: &&mut Pack| {
             p.used.len() + tests.len() <= max_tests
-                && tests.iter().all(|t| !p.used.contains(t))
+                && match repeating {
+                    Some(single) => attempts::fits(p, tests, reach, single),
+                    None => tests.iter().all(|t| !p.used.contains_key(t)),
+                }
                 && keeps_leaks_out(p, tests, reach)
         };
         let index = match packs.iter_mut().position(|p| fits(&p)) {
@@ -2268,7 +2325,7 @@ pub fn pack(mutants: &[usize], reach: &Reach, max_tests: usize) -> (Vec<Pack>, V
                 packs.len() - 1
             }
         };
-        place(&mut packs[index], id, tests);
+        place(&mut packs[index], id, tests, reach);
     }
     let solo = mutants
         .iter()
@@ -2286,7 +2343,7 @@ fn keeps_leaks_out(pack: &Pack, tests: &BTreeSet<String>, reach: &Reach) -> bool
     }
     tests.iter().all(|test| {
         let home = reach.home.get(test);
-        let mut neighbours = pack.used.iter().filter(|u| reach.home.get(*u) == home);
+        let mut neighbours = pack.used.keys().filter(|u| reach.home.get(*u) == home);
         if reach.queuing.contains(test) {
             neighbours.next().is_none()
         } else {
@@ -2295,10 +2352,14 @@ fn keeps_leaks_out(pack: &Pack, tests: &BTreeSet<String>, reach: &Reach) -> bool
     })
 }
 
-fn place(pack: &mut Pack, id: usize, tests: &BTreeSet<String>) {
+fn place(pack: &mut Pack, id: usize, tests: &BTreeSet<String>, reach: &Reach) {
     pack.mutants.push(id);
     for test in tests {
-        pack.used.insert(test.clone());
+        let mutants = pack.used.entry(test.clone()).or_default();
+        *mutants += 1;
+        if *mutants > 1 {
+            pack.repeats += attempts::one_more(test, reach);
+        }
         pack.plan.push((test.clone(), id));
     }
 }
@@ -2321,7 +2382,11 @@ fn resolve(
             ..Resolved::default()
         };
     };
-    let mut found = Resolved::default();
+    let attempts = results.attempts.as_ref();
+    let mut found = Resolved {
+        leaking: attempts.map_or_else(BTreeSet::new, |a| a.leaking.clone()),
+        ..Resolved::default()
+    };
     for &id in &pack.mutants {
         match pack_verdict(&reach.by_mutant[&id], id, results) {
             PackVerdict::Decided(outcome, killed_by) => {
@@ -2357,11 +2422,11 @@ fn pack_verdict(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> P
     // may skip a killed mutant's other tests.
     let failed: Vec<&String> = tests
         .iter()
-        .filter(|t| results.outcome.get(*t) == Some(&false))
+        .filter(|t| results.passed(t, id) == Some(false))
         .collect();
     let real: Vec<String> = failed
         .iter()
-        .filter(|t| !results.polluted.contains(**t))
+        .filter(|t| !results.polluted(t, id))
         .map(|t| t.to_string())
         .collect();
     if !real.is_empty() {
@@ -2370,7 +2435,7 @@ fn pack_verdict(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> P
     if !failed.is_empty() {
         return PackVerdict::Fresh;
     }
-    if tests.iter().any(|t| !results.outcome.contains_key(t)) {
+    if tests.iter().any(|t| results.passed(t, id).is_none()) {
         return unreported(tests, id, results);
     }
     if tests.iter().any(|t| !results.activated(t, id)) {
@@ -2381,13 +2446,13 @@ fn pack_verdict(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> P
 
 /// A mutant some of whose tests never reported.
 fn unreported(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> PackVerdict {
-    if !results.timed_out || tests.iter().any(|t| results.running.contains(t)) {
+    if tests.iter().any(|t| results.stopped_in(t, id)) {
         return PackVerdict::Undecided;
     }
     PackVerdict::CutShort(
         tests
             .iter()
-            .filter(|t| results.outcome.contains_key(*t) && results.activated(t, id))
+            .filter(|t| results.passed(t, id).is_some() && results.activated(t, id))
             .cloned()
             .collect(),
     )
@@ -2484,7 +2549,7 @@ mod tests {
         ]);
         let mut pack = Pack::default();
         for id in [1, 2, 3, 4] {
-            place(&mut pack, id, &reach.by_mutant[&id]);
+            place(&mut pack, id, &reach.by_mutant[&id], &reach);
         }
         let outcome = [("Passed", true), ("Failed", false), ("Whole", true)]
             .map(|(test, passed)| (test.to_string(), passed));
@@ -2509,7 +2574,7 @@ mod tests {
         let reach = reach(&[(1, &["A"]), (2, &["B"])]);
         let mut pack = Pack::default();
         for id in [1, 2] {
-            place(&mut pack, id, &reach.by_mutant[&id]);
+            place(&mut pack, id, &reach.by_mutant[&id], &reach);
         }
         let mut outcomes = HashMap::new();
         let found = resolve(&pack, &reach, &None, &mut outcomes, &mut HashMap::new());
@@ -2623,7 +2688,7 @@ mod tests {
     #[test]
     fn a_mutant_stopped_in_a_loop_is_a_timeout_whatever_its_test_reported() {
         let reach = reach(&[(0, &["A"]), (1, &["B"]), (2, &["C"])]);
-        let (packs, _) = pack(&[0, 1, 2], &reach, 100);
+        let (packs, _) = pack(&[0, 1, 2], &reach, 100, None);
         // A caught what stopped it and passed; C fails without its mutant too.
         let mut results = TestResults::of(
             [("A", true), ("B", false), ("C", false)]
@@ -2665,7 +2730,7 @@ mod tests {
     #[test]
     fn a_pack_sends_polluted_kills_and_inert_mutants_to_a_fresh_process() {
         let reach = reach(&[(0, &["A"]), (1, &["B"]), (2, &["C"]), (3, &["D"])]);
-        let (packs, _) = pack(&[0, 1, 2, 3], &reach, 100);
+        let (packs, _) = pack(&[0, 1, 2, 3], &reach, 100, None);
         let mut results = TestResults::of(
             [("A", false), ("B", false), ("C", true), ("D", true)]
                 .iter()
@@ -2691,7 +2756,7 @@ mod tests {
                 passed: vec![2],
                 undecided: vec![],
                 fresh: vec![1, 3],
-                cut_short: vec![],
+                ..Resolved::default()
             }
         );
     }
@@ -3045,12 +3110,12 @@ mod tests {
             .home
             .insert("other".to_string(), "t.spec.ts".to_string());
         leaky.queuing.insert("q".to_string());
-        let (packs, _) = pack(&[0, 1, 2, 3], &leaky, 100);
+        let (packs, _) = pack(&[0, 1, 2, 3], &leaky, 100, None);
         assert_eq!(packs.len(), 2, "{packs:?}");
         for p in &packs {
             let in_file: Vec<&String> = p
                 .used
-                .iter()
+                .keys()
                 .filter(|t| leaky.home[*t] == "s.spec.ts")
                 .collect();
             assert!(
@@ -3058,10 +3123,70 @@ mod tests {
                 "{packs:?}"
             );
         }
-        let with_other = packs.iter().find(|p| p.used.contains("other")).unwrap();
+        let with_other = packs.iter().find(|p| p.used.contains_key("other")).unwrap();
         assert!(
             with_other.used.len() > 1,
             "another file's test still shares a pack"
+        );
+    }
+
+    #[test]
+    fn a_runner_that_repeats_tests_tries_many_mutants_on_one() {
+        let quick = |test: &str| (test.to_string(), Duration::from_millis(1));
+        let mut reach = reach(&[
+            (0, &["A"]),
+            (1, &["A"]),
+            (2, &["A"]),
+            (3, &["B"]),
+            (4, &["B"]),
+        ]);
+        reach.times = [quick("A"), quick("B")].into();
+        let ids = [0, 1, 2, 3, 4];
+        let count =
+            |reach: &Reach, single: &[&str]| pack(&ids, reach, 100, Some(&set(single))).0.len();
+        assert_eq!(count(&reach, &[]), 1);
+        assert_eq!(count(&reach, &["A"]), 3, "A leaves state behind");
+        let (packs, _) = pack(&ids, &reach, 100, Some(&set(&[])));
+        assert_eq!(packs[0].plan.len(), 5);
+        assert!(packs[0].repeats > Duration::ZERO, "its limit counts them");
+        reach.times.insert("A".into(), Duration::from_secs(3));
+        assert_eq!(count(&reach, &[]), 3, "a slow test gains nothing");
+        assert_eq!(pack(&ids, &reach, 100, None).0.len(), 3);
+    }
+
+    #[test]
+    fn each_attempt_on_a_test_decides_its_own_mutant() {
+        let tests: &[&str] = &["A"];
+        let reach = reach(&[(0, tests), (1, tests), (2, tests), (3, tests), (4, tests)]);
+        let (packs, _) = pack(&[0, 1, 2, 3, 4], &reach, 100, Some(&set(&[])));
+        let of = |ids: &[usize]| ids.iter().map(|id| ("A".to_string(), *id)).collect();
+        // 2 failed although it never took effect; 3 never ended; 4 never started.
+        let results = TestResults {
+            attempts: Some(attempts::Attempts::read(
+                "fail\tA\t0\npass\tA\t1\nfail\tA\t2\ntry\tA\t3\n",
+            )),
+            activated: Some(of(&[0, 1])),
+            timed_out: true,
+            ..TestResults::default()
+        };
+        let mut outcomes = HashMap::new();
+        let found = resolve(
+            &packs[0],
+            &reach,
+            &Some(results),
+            &mut outcomes,
+            &mut HashMap::new(),
+        );
+        assert_eq!(outcomes, [(0, Outcome::Killed)].into());
+        assert_eq!(
+            found,
+            Resolved {
+                passed: vec![1],
+                fresh: vec![2],
+                undecided: vec![3],
+                cut_short: vec![(4, BTreeSet::new())],
+                ..Resolved::default()
+            }
         );
     }
 
@@ -3073,7 +3198,7 @@ mod tests {
             (2, &["A.one"]),
             (3, &["C.one"]),
         ]);
-        let (packs, solo) = pack(&[0, 1, 2, 3], &reach, 100);
+        let (packs, solo) = pack(&[0, 1, 2, 3], &reach, 100, None);
         assert!(solo.is_empty());
         // 0 and 2 both need A.one, so they cannot share; 1 and 3 fit with either.
         assert_eq!(packs.len(), 2);
@@ -3146,7 +3271,7 @@ mod tests {
     fn packs_respect_the_test_limit_and_outside_reach_runs_solo() {
         let mut reach = reach(&[(0, &["A"]), (1, &["B"]), (2, &["C"])]);
         reach.outside.insert(2);
-        let (packs, solo) = pack(&[0, 1, 2], &reach, 1);
+        let (packs, solo) = pack(&[0, 1, 2], &reach, 1, None);
         assert_eq!(packs.len(), 2);
         assert_eq!(solo, [2]);
     }
@@ -3154,7 +3279,7 @@ mod tests {
     #[test]
     fn resolving_a_pack_uses_each_mutants_own_tests() {
         let reach = reach(&[(0, &["A", "B"]), (1, &["C"]), (2, &["D"])]);
-        let (packs, _) = pack(&[0, 1, 2], &reach, 100);
+        let (packs, _) = pack(&[0, 1, 2], &reach, 100, None);
         let results: HashMap<String, bool> = [("A", true), ("B", false), ("C", true)]
             .iter()
             .map(|(t, p)| (t.to_string(), *p))
@@ -3179,6 +3304,7 @@ mod tests {
                 undecided: vec![2],
                 fresh: vec![],
                 cut_short: vec![],
+                ..Resolved::default()
             }
         );
         assert_eq!(
@@ -3190,7 +3316,7 @@ mod tests {
         // A failing test decides its mutant even when the run skipped the
         // mutant's other tests; without one, a missing test leaves it open.
         let skipped = self::reach(&[(0, &["A", "B"]), (1, &["C", "D"])]);
-        let (packs, _) = pack(&[0, 1], &skipped, 100);
+        let (packs, _) = pack(&[0, 1], &skipped, 100, None);
         let results: HashMap<String, bool> = [("A", false), ("C", true)]
             .iter()
             .map(|(t, p)| (t.to_string(), *p))

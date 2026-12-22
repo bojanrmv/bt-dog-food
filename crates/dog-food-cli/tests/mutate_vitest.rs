@@ -69,6 +69,18 @@ fn mutation_runs_on_a_vitest_package() {
     assert_eq!(outcome(&report, "count", 28, "-= -> +="), "timeout");
     assert_eq!(outcome(&report, "count", 29, "+= -> -="), "killed");
 
+    // This test fails when it runs again in the same load, whatever mutant is
+    // on: only its first failure in a load counts.
+    assert_eq!(outcome(&report, "notify", 37, "* -> /"), "killed");
+    assert_eq!(outcome(&report, "notify", 36, "> -> <="), "killed");
+    assert_eq!(outcome(&report, "notify", 36, "> -> >="), "survived");
+
+    // Many mutants of one test go in one run.
+    let (_, alone) = run(root, &["--no-cache", "--no-mix"]);
+    assert_eq!(report["tally"], alone["tally"], "{report}");
+    let runs = |report: &serde_json::Value| report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs(&report) < runs(&alone), "{report}");
+
     // Reached while the module loads, outside any test: a run of its own
     // has the mutant on from the start, and the test that reads the value
     // kills it. Nothing reads the second value.

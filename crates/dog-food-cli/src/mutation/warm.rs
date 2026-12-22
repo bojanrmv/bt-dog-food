@@ -20,6 +20,7 @@ use super::exec::{self, cpu};
 use super::TestRun;
 
 const SERVER: &str = include_str!("../../assets/dgf-vitest-server.mjs");
+const RUNNER: &str = include_str!("../../assets/dgf-vitest-runner.mjs");
 
 /// How a line from the server starts.
 const MARK: &str = "\u{1}dgf\t";
@@ -38,8 +39,8 @@ const IDLE_START: Duration = Duration::from_secs(120);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
-    /// The test runner started.
-    Init,
+    /// The test runner started; whether it can repeat tests with dgf's runner.
+    Init(bool),
     /// A run ended; whether anything in it failed.
     Done(bool),
     /// It cannot serve, with the reason.
@@ -52,7 +53,7 @@ fn parse(line: &str) -> Option<Line> {
     if let Some(rest) = line.strip_prefix(MARK) {
         let (word, text) = rest.split_once('\t').unwrap_or((rest, ""));
         return match word {
-            "init" => Some(Line::Init),
+            "init" => Some(Line::Init(text.trim() == "1")),
             "done" => Some(Line::Done(text.trim() == "1")),
             "refused" => Some(Line::Refused(text.trim().to_string())),
             _ => None,
@@ -86,6 +87,8 @@ pub struct WarmRun<'a> {
     /// Test files relative to the runner's root; none means all of them.
     pub files: &'a [String],
     pub env: &'a [(&'a str, String)],
+    /// Whether it tries many mutants per test, with dgf's own runner.
+    pub attempts: bool,
     pub report: &'a Path,
     pub log: &'a Path,
     /// Its output folder.
@@ -109,6 +112,8 @@ pub struct Warm {
     input: Option<ChildStdin>,
     lines: Receiver<Line>,
     control: PathBuf,
+    /// It can repeat tests, with another mutant on each time.
+    pub repeats: bool,
     /// It could not be stopped from the outside and has to go.
     pub stuck: bool,
 }
@@ -129,6 +134,14 @@ pub fn server_file(folder: &Path) -> Result<PathBuf, String> {
     let file = folder.join("dgf-vitest-server.mjs");
     std::fs::write(&file, SERVER).map_err(|err| format!("{}: {err}", file.display()))?;
     Ok(file)
+}
+
+/// Writes dgf's own test runner into the `package`, where it finds the
+/// package's Vitest; the path it is at.
+pub fn runner_file(package: &Path) -> Option<PathBuf> {
+    let file = package.join("dgf-vitest-runner.mjs");
+    std::fs::write(&file, RUNNER).ok()?;
+    Some(file)
 }
 
 impl Warm {
@@ -171,6 +184,7 @@ impl Warm {
             input,
             lines,
             control,
+            repeats: false,
             stuck: false,
         };
         warm.first_run(limit, &log)
@@ -180,7 +194,7 @@ impl Warm {
     fn first_run(mut self, limit: Duration, log: &Path) -> Started {
         loop {
             match self.wait(limit, true) {
-                Waited::Line(Line::Init) => continue,
+                Waited::Line(Line::Init(repeats)) => self.repeats = repeats,
                 Waited::Line(Line::Done(failed)) => {
                     let status = if failed {
                         TestRun::Failed
@@ -210,6 +224,7 @@ impl Warm {
             "files": run.files,
             "report": run.report,
             "log": run.log,
+            "attempts": run.attempts,
         });
         let input = self.input.as_mut().ok_or("its input is closed")?;
         writeln!(input, "{request}")
@@ -418,7 +433,8 @@ mod tests {
 
     #[test]
     fn the_servers_lines_are_told_from_the_runners_output() {
-        assert_eq!(parse("\u{1}dgf\tinit"), Some(Line::Init));
+        assert_eq!(parse("\u{1}dgf\tinit"), Some(Line::Init(false)));
+        assert_eq!(parse("\u{1}dgf\tinit\t1"), Some(Line::Init(true)));
         assert_eq!(parse("\u{1}dgf\tdone\t1"), Some(Line::Done(true)));
         assert_eq!(parse("\u{1}dgf\tdone\t0"), Some(Line::Done(false)));
         assert_eq!(
@@ -586,6 +602,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                 free: &Cell::default(),
                 files: &[],
                 env: &[],
+                attempts: false,
                 report: &report,
                 log: &log,
                 folder: self.folder.path(),
@@ -614,6 +631,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
                     free: &Cell::default(),
                     files: &files,
                     env: &[("WANTED", wanted.to_string())],
+                    attempts: false,
                     report: &report,
                     log: &log,
                     folder: self.folder.path(),
