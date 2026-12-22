@@ -98,6 +98,9 @@ pub struct Row {
     pub time: Duration,
     /// The test's source file, when the adapter reports it.
     pub file: String,
+    /// What its test collection takes besides its tests (fixtures), when the
+    /// framework tells: every run with one of its tests pays it.
+    pub setup: Option<Duration>,
 }
 
 /// What a worker reported for one request.
@@ -202,7 +205,8 @@ fn activated(line: &str) -> Option<(String, usize)> {
     Some((test.to_string(), id.trim().parse().ok()?))
 }
 
-/// A "result" line: test, passed or failed, milliseconds, source file.
+/// A "result" line: test, passed or failed, milliseconds, source file, and
+/// the milliseconds its collection's fixtures take.
 fn row(line: &str) -> Option<Row> {
     let mut parts = line.strip_prefix("result\t")?.split('\t');
     let test = parts.next()?.to_string();
@@ -214,6 +218,10 @@ fn row(line: &str) -> Option<Row> {
         passed,
         time: Duration::from_millis(ms),
         file,
+        setup: parts
+            .next()
+            .and_then(|p| p.trim().parse().ok())
+            .map(Duration::from_millis),
     })
 }
 
@@ -758,9 +766,13 @@ mod tests {
                 passed: false,
                 time: Duration::from_millis(12),
                 file: "C:/t/ATests.cs".into(),
+                setup: None,
             })
         );
         assert_eq!(row("result\tA.B.d\tpassed\t3\t").unwrap().file, "");
+        let with_fixtures = row("result\tA.B.d\tpassed\t3\t\t400").unwrap();
+        assert_eq!(with_fixtures.setup, Some(Duration::from_millis(400)));
+        assert_eq!(row("result\tA.B.d\tpassed\t3\t\t").unwrap().setup, None);
         assert!(row("done").is_none());
         assert!(row("ready\t4").is_none());
         assert_eq!(

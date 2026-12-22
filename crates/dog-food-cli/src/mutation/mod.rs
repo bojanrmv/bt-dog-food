@@ -323,6 +323,9 @@ pub struct Reach {
     pub duration: Duration,
     /// Each test's time in the run without mutants.
     pub times: HashMap<String, Duration>,
+    /// What one more test run with a test costs besides the test (the fixtures
+    /// it needs), where the runner tells.
+    pub again: HashMap<String, Duration>,
     /// Per test home (project or file): what a run of it takes besides its
     /// tests (starting the test host, discovery).
     pub startup: HashMap<String, Duration>,
@@ -1987,9 +1990,13 @@ fn run_packs(
 /// What a test that needs a pack to itself costs on top of its own time.
 const NEEDS_A_PACK: Duration = Duration::from_secs(2);
 
+/// The most that one more pack counts for, and what it counts for when the
+/// runner does not tell: about what a warm Vitest run takes to load its files.
+const ONE_MORE_PACK: Duration = Duration::from_millis(500);
+
 /// Up to `count` tests per mutant that it has not `tried`: the cheapest,
-/// where a test costs its time plus half a second for every mutant it
-/// already carries (each one needs a pack of its own).
+/// where a test costs its time plus one more run for every mutant it already
+/// carries (each one needs a pack of its own).
 fn next_tests(
     mutants: &[usize],
     reach: &Reach,
@@ -2019,7 +2026,8 @@ fn next_tests(
             } else {
                 Duration::ZERO
             };
-            time + alone + Duration::from_millis(500) * load.get(t).copied().unwrap_or(0)
+            let again = reach.again.get(*t).copied().unwrap_or(ONE_MORE_PACK);
+            time + alone + again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0)
         });
         tests.truncate(count);
         for test in &tests {
@@ -2917,6 +2925,34 @@ mod tests {
         assert!(!result.partial.contains_key(&1), "no test of it ran");
         let solos = fake.calls().iter().filter(|c| c.contains("mutant")).count();
         assert_eq!(solos, 2);
+    }
+
+    #[test]
+    fn a_quick_test_takes_every_mutant_unless_running_it_again_costs_more_than_a_slow_one() {
+        let mut reach = reach(&[
+            (0, &["Quick", "Slow"]),
+            (1, &["Quick", "Slow"]),
+            (2, &["Quick", "Slow"]),
+        ]);
+        reach.times.insert("Quick".into(), Duration::from_millis(1));
+        reach
+            .times
+            .insert("Slow".into(), Duration::from_millis(200));
+        let on_quick = |reach: &Reach| {
+            let first = next_tests(&[0, 1, 2], reach, &HashMap::new(), 1);
+            let tests = first.by_mutant.values();
+            tests.filter(|tests| tests.contains("Quick")).count()
+        };
+        assert_eq!(on_quick(&reach), 2, "not told: half a second");
+        reach
+            .again
+            .insert("Quick".into(), Duration::from_millis(10));
+        assert_eq!(on_quick(&reach), 3);
+        // Its fixture is built again in every run.
+        reach
+            .again
+            .insert("Quick".into(), Duration::from_millis(400));
+        assert_eq!(on_quick(&reach), 2);
     }
 
     #[test]

@@ -32,6 +32,9 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// Every test's time in a baseline, read by the next run to split its baseline evenly.
 const TIMES: &str = "baseline-times.tsv";
 
+/// What a test run costs in a warm worker besides its tests and their fixtures.
+const REQUEST: Duration = Duration::from_millis(10);
+
 #[derive(Clone)]
 struct Project {
     path: PathBuf,
@@ -565,6 +568,9 @@ impl Dotnet {
                 results.files.insert(row.test.clone(), file);
             }
             results.times.insert(row.test.clone(), row.time);
+            if let Some(setup) = row.setup {
+                results.again.insert(row.test.clone(), REQUEST + setup);
+            }
             results.outcome.insert(row.test, row.passed);
         }
         results
@@ -1000,6 +1006,7 @@ impl Engine for Dotnet {
             startup,
             home: results.home,
             times: results.times,
+            again: results.again,
             duration: started.elapsed(),
             ..Reach::default()
         };
@@ -1846,6 +1853,8 @@ struct Results {
     files: HashMap<String, String>,
     /// Test → how long it ran (all rows of a theory together).
     times: HashMap<String, Duration>,
+    /// Test → what one more run with it costs besides it, when known.
+    again: HashMap<String, Duration>,
     /// Test project (assembly) → how long its run took.
     walls: HashMap<String, Duration>,
     /// Failed tests that fail without their mutant too (the kill check).
@@ -1879,6 +1888,7 @@ impl Results {
         self.home.extend(other.home);
         self.files.extend(other.files);
         self.times.extend(other.times);
+        self.again.extend(other.again);
         self.polluted.extend(other.polluted);
         self.activated.extend(other.activated);
         self.running.extend(other.running);

@@ -7,6 +7,7 @@ What each version changed for people who use `dgf`. A version is not released wi
 Faster:
 
 - `dgf mutate --run` on C#: code that runs many times in a test (loops, parsers) is tested several times faster with xUnit v2 and MSTest, because asking which mutant is on now takes about a nanosecond instead of a few hundred. The run that finds which tests reach which mutants is faster too.
+- `dgf mutate --run` on C# with xUnit v2: a mutant's first test is the quick one more often. A test that has mutants already counted as half a second slower for each; now it counts as what running it again takes, fixtures included.
 
 ## 0.1.10
 
