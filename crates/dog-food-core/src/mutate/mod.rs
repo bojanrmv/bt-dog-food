@@ -13,6 +13,7 @@ mod pattern;
 mod rust;
 mod statics;
 mod suppress;
+mod tables;
 mod typescript;
 
 use std::collections::{HashMap, HashSet};
@@ -564,14 +565,23 @@ pub fn schemata(
 /// the class `probe` names. `Check` returns the original's value and notes
 /// each mutant whose value differs; only one arm runs, so the original is
 /// still evaluated once.
+///
+/// A mutant in a table of constants (see `tables`) is switched where the
+/// field is read: `C.Held<T>` keeps its value, and `C.Among(first, last)`
+/// tells which of the field's mutants is on.
 pub fn schemata_probed(
     source: &str,
     mutants: &[&Mutant],
     switch: &dyn Fn(usize) -> String,
     probe: &str,
 ) -> String {
-    let mut sites: Vec<(usize, usize)> =
-        mutants.iter().map(|m| (m.site_start, m.site_end)).collect();
+    let tables = switched_tables(source, mutants);
+    let mut sites: Vec<(usize, usize)> = mutants
+        .iter()
+        .map(|m| (m.site_start, m.site_end))
+        .filter(|&(start, _)| !tables.values().any(|t| t.declaration.contains(&start)))
+        .chain(tables.keys().copied())
+        .collect();
     sites.sort_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
     sites.dedup();
     let blank = without_comments(source, Language::CSharp);
@@ -585,8 +595,28 @@ pub fn schemata_probed(
         probe: Some(probe),
         tails: HashSet::new(),
         pins: HashMap::new(),
+        tables,
     };
     rewrite.render(0, source.len(), &sites)
+}
+
+/// The tables with mutants, by where they are. One with a mutant on several
+/// lines keeps its switches in place.
+fn switched_tables(source: &str, mutants: &[&Mutant]) -> HashMap<(usize, usize), tables::Table> {
+    let Ok(tree) = crate::parse(source, Language::CSharp, "<memory>") else {
+        return HashMap::new();
+    };
+    tables::tables(tree.root_node(), source.as_bytes())
+        .into_iter()
+        .filter(|table| {
+            let mut of_table = mutants
+                .iter()
+                .filter(|m| table.declaration.contains(&m.site_start))
+                .peekable();
+            of_table.peek().is_some() && of_table.all(|m| !m.multiline)
+        })
+        .map(|table| ((table.declaration.start, table.declaration.end), table))
+        .collect()
 }
 
 /// Most mutants one `Check` call compares.
@@ -639,6 +669,7 @@ pub fn schemata_typed(
         probe: None,
         tails,
         pins,
+        tables: HashMap::new(),
     };
     rewrite.render(0, source.len(), &sites)
 }
@@ -1091,6 +1122,8 @@ struct Rewrite<'a> {
     tails: HashSet<(usize, usize)>,
     /// TypeScript function bodies that keep their type (see [`pins`]).
     pins: HashMap<(usize, usize), Pin>,
+    /// C# fields whose mutants are switched where the field is read.
+    tables: HashMap<(usize, usize), tables::Table>,
 }
 
 impl Rewrite<'_> {
@@ -1115,6 +1148,9 @@ impl Rewrite<'_> {
     }
 
     fn wrap(&self, start: usize, end: usize, inner: &[(usize, usize)]) -> String {
+        if let (Some(table), Some(class)) = (self.tables.get(&(start, end)), self.probe) {
+            return self.picked(table, class);
+        }
         let mut text = self.render(start, end, inner);
         if let Some(prefix) = self.at(start, end).find_map(|m| m.prefix.as_ref()) {
             text = format!("{prefix} {text}");
@@ -1143,6 +1179,48 @@ impl Rewrite<'_> {
         } else {
             format!("({TYPED_SWITCH}() ? ({text}) as never : ({original}))")
         }
+    }
+
+    /// The field of `table` under another name with its own value, one value
+    /// for each mutant, and a property in the field's place that picks one.
+    /// Every mutant's value is on the line of the mutant.
+    fn picked(&self, table: &tables::Table, class: &str) -> String {
+        let source = self.source;
+        let (declaration, of) = (&table.declaration, &table.of);
+        let name = &source[table.name.clone()];
+        let mut text = format!(
+            "{}{name}__dgf{}",
+            &source[declaration.start..table.name.start],
+            &source[table.name.end..declaration.end]
+        );
+        let ids: Vec<&&Mutant> = self
+            .mutants
+            .iter()
+            .filter(|m| declaration.contains(&m.site_start))
+            .collect();
+        let mut picks = String::new();
+        for m in &ids {
+            let (id, line) = (m.id, position(source.as_bytes(), m.site_start).0);
+            let value = one_line(&format!(
+                "{}{}{}{}",
+                table.prefix,
+                &self.blank[table.value.start..m.start_byte],
+                m.replacement,
+                &self.blank[m.end_byte..table.value.end]
+            ));
+            text.push_str(&format!(
+                "\n#line {line}\nprivate static {class}.Held<{of}> {name}__{id}; private static {of} {name}__dgf{id}() \
+                 {{ return ({name}__{id} ?? ({name}__{id} = new {class}.Held<{of}>({value}))).Value; }}"
+            ));
+            picks.push_str(&format!("case {id}: return {name}__dgf{id}(); "));
+        }
+        let first = ids.iter().map(|m| m.id).min().unwrap_or_default();
+        let last = ids.iter().map(|m| m.id).max().unwrap_or_default();
+        let line = position(source.as_bytes(), declaration.end).0;
+        text.push_str(&format!(
+            "\n#line {line}\nprivate static {of} {name} {{ get {{ switch ({class}.Among({first}, {last})) {{ {picks}default: return {name}__dgf; }} }} }}"
+        ));
+        text
     }
 
     /// The mutants whose switch goes around `start..end`.

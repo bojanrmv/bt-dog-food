@@ -16,6 +16,8 @@ Faster:
 - `dgf mutate --run` on C#: a mutant that makes its test hang no longer holds back the mutants it shares a test run with, and runs alone while the others go on. One hung mutant among eight: 8 s where it took 13 s.
 - `dgf mutate --run` on C# with xUnit v2: a test that a mutant fails is checked without the mutant in the same class and collection fixtures. They were built once more for that, which took longer than the tests where a fixture starts a host or a database.
 - `dgf mutate --run` on C# with xUnit v2: where class or collection fixtures take 100 ms or more, they are built once for many mutants instead of once for each mutant of a test. 80 mutants, two broad tests and a fixture of 1 s: 2 s where it took 13 s.
+- `dgf mutate --run` on C#: mutants in tables of constants (private static readonly fields of literals, and arrays and collections of them) run in warm test processes with the tests that read the field. Each needed a new process, and every test when none failed. 9 such mutants: 0.5 s where they took 5 s.
+- `dgf mutate --run` on C# with several test projects: a mutant in code that runs outside any test (a static constructor, a lazy cache) starts with the test project whose tests ran that code, and the other projects do not run once a test failed.
 - `dgf mutate --run` on C# with a test filter on categories, traits or other properties (`Category!=Slow`): the run that finds which tests reach which mutants is split over several workers, as it was only without such a filter.
 
 Fixed:

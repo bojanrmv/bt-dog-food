@@ -570,3 +570,56 @@ second");
         return default;
     }
 }
+
+/// Constants whose mutants are picked when the field is read.
+public class Tables<T>
+{
+    // mutant: arithmetic + -> -
+    // mutant: initializer { 2 + 1, -1 } -> { }
+    // mutant: unary - -> +
+    private static readonly int[] Steps = { 2 + 1, -1 }; // the first two
+    // mutant: collection ["red", nameof(Tables<T>)] -> []
+    // mutant: string "red" -> ""
+    static readonly string[] Names = ["red", nameof(Tables<T>)];
+    // mutant: initializer { "a" + "b" } -> { }
+    // mutant: string "a" -> ""
+    // mutant: string "b" -> ""
+    private static readonly string[]? Maybe = { "a" + "b" };
+    // mutant: arithmetic * -> /
+    // mutant: initializer { { 1 * 2, 2 }, { 3, 4 } } -> { }
+    private static readonly int[,] Grid = { { 1 * 2, 2 }, { 3, 4 } };
+    // mutant: arithmetic * -> /
+    private static readonly long Limit = 5 * 60;
+    // mutant: arithmetic + -> -
+    private static readonly byte Small = 3 + 2;
+    // mutant: boolean false -> true
+    // mutant: logical && -> ||
+    // mutant: negation !false -> false
+    // mutant: relational < -> <=
+    // mutant: relational < -> >
+    private static readonly bool On = !false && 1 < 2;
+    // mutant: arithmetic * -> /
+    private static readonly System.TimeSpan? Wait = System.TimeSpan.FromSeconds(5 * 60);
+    private static readonly System.Collections.Generic.Dictionary<string, int[]> Ranges = new()
+    {
+        // mutant: arithmetic + -> -
+        // mutant: string "low" -> ""
+        ["low"] = new[] { 1 + 1 },
+        // mutant: arithmetic - -> +
+        // mutant: string "high" -> ""
+        /* and */ ["high"] = new[] { 9 - 1 },
+    };
+    private static readonly System.Collections.Generic.HashSet<string> Known =
+        // mutant: initializer { "a" } -> { }
+        // mutant: string "a" -> ""
+        new System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal) { "a" };
+    // mutant: arithmetic + -> -
+    // mutant: string "x" -> ""
+    private static readonly (int Low, string Name)[] Pairs = new[] { (1 + 2, "x") };
+    private static readonly int Doubled = Pairs[0].Low;
+
+    public static object Read(int i) =>
+        // mutant: string "low" -> ""
+        (Steps[i], Names[i], Maybe?[i], Grid[i, 0], Limit, Small, On, Wait?.Ticks, Ranges["low"][i],
+            Known.Count, Pairs[i].Name, Tables<T>.Doubled);
+}

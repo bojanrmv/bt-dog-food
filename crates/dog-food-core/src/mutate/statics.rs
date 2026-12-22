@@ -214,7 +214,7 @@ fn members_in(root: Node, src: &[u8]) -> Vec<Range<usize>> {
         .collect()
 }
 
-fn is_static(node: Node, src: &[u8]) -> bool {
+pub(super) fn is_static(node: Node, src: &[u8]) -> bool {
     let mut cursor = node.walk();
     let found = node
         .children(&mut cursor)
@@ -243,7 +243,7 @@ fn declared(node: Node, src: &[u8]) -> Vec<String> {
 
 /// The expression whose value `node` changes: what it assigns, counts up or
 /// down, passes by reference, or calls a method on that changes it.
-fn changed_by<'t>(node: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+pub(super) fn changed_by<'t>(node: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
     match node.kind() {
         "assignment_expression" => node.child_by_field_name("left"),
         "prefix_unary_expression" | "postfix_unary_expression" => {
@@ -255,7 +255,7 @@ fn changed_by<'t>(node: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
     }
 }
 
-fn has_token(node: Node, tokens: &[&str]) -> bool {
+pub(super) fn has_token(node: Node, tokens: &[&str]) -> bool {
     let mut cursor = node.walk();
     let found = node
         .children(&mut cursor)
@@ -273,7 +273,7 @@ fn changed_by_call<'t>(call: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
 }
 
 /// Which of `names` appear in `node`.
-fn used(node: Node, names: &BTreeSet<String>, src: &[u8]) -> BTreeSet<String> {
+pub(super) fn used(node: Node, names: &BTreeSet<String>, src: &[u8]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     walk(node, &mut |n| {
         if n.kind() == "identifier" {

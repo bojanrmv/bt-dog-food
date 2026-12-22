@@ -70,6 +70,52 @@ namespace DogFood.Mutation
                 : IsByName(id);
         }
 
+        /// Which of the mutants `first` to `last`, those of a table of constants, is on; -1 for none.
+        /// Asked every time the table is read, so that its size does not matter. A run that records
+        /// reach notes them all here.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static int Among(int first, int last)
+        {
+            if (!Direct || Signal[0] != 0)
+            {
+                return AmongByName(first, last);
+            }
+            var on = System.Threading.Volatile.Read(ref Signal[1]);
+            return on >= first && on <= last && TookEffect(on) ? on : -1;
+        }
+
+        private static int AmongByName(int first, int last)
+        {
+            var folder = ReachFolder();
+            var test = RunningTest();
+            if (folder != null)
+            {
+                RecordAll(folder, test, first, last);
+            }
+            if (Active >= first && Active <= last)
+            {
+                return Active;
+            }
+            var planned = PlannedFor(test);
+            if (planned < first || planned > last)
+            {
+                return -1;
+            }
+            Activated(test, planned);
+            return planned;
+        }
+
+        /// The value a table of constants has with one of its mutants, worked out once.
+        public sealed class Held<T>
+        {
+            public readonly T Value;
+
+            public Held(T value)
+            {
+                Value = value;
+            }
+        }
+
         private static bool TookEffect(int id)
         {
             if (Signal[2] != id)
@@ -232,23 +278,19 @@ namespace DogFood.Mutation
         /// Whether `id` is the mutant planned for `test`.
         private static bool Planned(string test, int id)
         {
-            if (Control != null)
-            {
-                return ControlPlanned(test, id);
-            }
-            var plan = State[0] as System.Collections.Generic.Dictionary<string, int>;
-            int planned;
-            return plan != null && plan.TryGetValue(test, out planned) && planned == id;
+            return PlannedFor(test) == id;
         }
 
-        private static bool ControlPlanned(string test, int id)
+        /// The mutant planned for `test`, -1 for none.
+        private static int PlannedFor(string test)
         {
-            if (controlPlanned == null)
+            if (Control != null && controlPlanned == null)
             {
-                return controlMutant == id;
+                return controlMutant;
             }
-            int inSet;
-            return controlPlan != null && controlPlan.TryGetValue(test, out inSet) && inSet == id;
+            var plan = Control != null ? controlPlan : State[0] as System.Collections.Generic.Dictionary<string, int>;
+            int planned;
+            return plan != null && plan.TryGetValue(test, out planned) ? planned : -1;
         }
 
         /// In a run that records reach, the switches of some comparisons and
@@ -578,26 +620,42 @@ namespace DogFood.Mutation
 
         private static void Record(string folder, string test, int id)
         {
+            RecordAll(folder, test, id, id);
+        }
+
+        /// Mutants that are always reached together are counted as one, the first.
+        private static void RecordAll(string folder, string test, int first, int last)
+        {
             var of = HitsOf(test);
-            var hit = of.Hit(id);
+            var hit = of.Hit(first);
             // Neither is due at most hits: only powers of two.
             if ((hit & (hit - 1)) != 0 || hit == 0)
             {
                 return;
             }
-            if (hit > 1024)
+            var kind = hit > 1024 ? null : RunsOnceKind(folder);
+            for (var id = first; id <= last; id++)
             {
-                NoteHits(folder, test, id, hit);
-                return;
+                if (hit > 1024)
+                {
+                    NoteHits(folder, test, id, hit);
+                }
+                else
+                {
+                    NoteReach(of, folder, id, kind);
+                }
             }
-            var kind = RunsOnceKind(folder);
-            if (test.Length == 0)
+        }
+
+        private static void NoteReach(TestHits of, string folder, int id, string kind)
+        {
+            if (of.Test.Length == 0)
             {
                 Pending(id, kind != null);
             }
             if (of.FirstOf(id, kind))
             {
-                Append(folder, ReachName, ReachLine(test, id, kind));
+                Append(folder, ReachName, ReachLine(of.Test, id, kind));
             }
         }
 
