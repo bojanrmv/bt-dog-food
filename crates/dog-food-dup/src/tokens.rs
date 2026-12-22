@@ -123,7 +123,7 @@ pub struct Source {
 /// another language or one that does not parse.
 pub fn blocks(path: &Path, index: usize, tests: bool) -> Option<(Source, Vec<Block>)> {
     let language = Language::from_path(path)?;
-    let source = std::fs::read_to_string(path).ok()?;
+    let source = dog_food_core::read_source(path).ok()?;
     if is_generated(&source) {
         return None;
     }

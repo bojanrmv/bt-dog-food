@@ -82,7 +82,7 @@ pub fn analyze_source(source: &str, language: Language) -> Result<Vec<FunctionMe
 pub fn analyze_file(path: &Path) -> Result<FileReport, Error> {
     let display = path.display().to_string();
     let language = Language::from_path(path).ok_or_else(|| Error::Unsupported(display.clone()))?;
-    let source = std::fs::read_to_string(path).map_err(|source| Error::Io {
+    let source = read_source(path).map_err(|source| Error::Io {
         path: display.clone(),
         source,
     })?;
@@ -93,6 +93,32 @@ pub fn analyze_file(path: &Path) -> Result<FileReport, Error> {
         functions,
         has_errors,
     })
+}
+
+/// The text of a source file. UTF-16 is known by its byte order mark; what is
+/// not UTF-8 otherwise is read as Latin-1, which older editors wrote: only
+/// letters in comments and strings can differ from what was meant.
+pub fn read_source(path: &Path) -> std::io::Result<String> {
+    std::fs::read(path).map(decode)
+}
+
+/// The text in the bytes of a source file: see [`read_source`].
+pub fn decode(bytes: Vec<u8>) -> String {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks()
+            .0
+            .iter()
+            .map(|pair| unit(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes.get(..2) {
+        Some([0xff, 0xfe]) => utf16(u16::from_le_bytes),
+        Some([0xfe, 0xff]) => utf16(u16::from_be_bytes),
+        _ => String::from_utf8(bytes)
+            .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect()),
+    }
 }
 
 fn analyze(
@@ -195,5 +221,24 @@ mod guard_tests {
         let owned = guarded::<()>("b.cs", || panic!("{}", String::from("owned")));
         assert!(owned.unwrap_err().to_string().contains("owned"));
         assert_eq!(guarded("c.cs", || Ok(1)).unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_are_read_in_the_encodings_editors_write() {
+        let text = "// Gr\u{fc}n\nclass A { }";
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let units = text.encode_utf16().flat_map(unit);
+            decode(mark.into_iter().chain(units).collect())
+        };
+        assert_eq!(decode(text.into()), text);
+        assert_eq!(utf16([0xff, 0xfe], u16::to_le_bytes), text);
+        assert_eq!(utf16([0xfe, 0xff], u16::to_be_bytes), text);
+        assert_eq!(decode(b"// Gr\xfcn\nclass A { }".to_vec()), text);
+        assert_eq!(decode(Vec::new()), "");
     }
 }

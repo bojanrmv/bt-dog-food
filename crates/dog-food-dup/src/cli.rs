@@ -176,6 +176,7 @@ fn run(args: &Args) -> Result<ExitCode, (u8, String)> {
         min_tokens: args.min_tokens,
         min_lines: args.min_lines,
     };
+    paths_exist(&args.paths)?;
     let changes = changes(args)?;
     let (paths, root) = scope(args, changes.as_ref());
     // The C# engine runs in its own process, alongside the syntactic scan.
@@ -216,6 +217,14 @@ fn run(args: &Args) -> Result<ExitCode, (u8, String)> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// A gate must not pass because a path was mistyped.
+fn paths_exist(paths: &[PathBuf]) -> Result<(), (u8, String)> {
+    match paths.iter().find(|path| !path.exists()) {
+        Some(missing) => Err((3, format!("path not found: {}", missing.display()))),
+        None => Ok(()),
+    }
 }
 
 /// The ids of the groups the merge base had, scanned the same way in a copy

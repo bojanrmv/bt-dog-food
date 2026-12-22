@@ -387,7 +387,7 @@ fn declaring(
     let mut sources: Vec<(Source, Vec<usize>)> = files
         .par_iter()
         .filter_map(|file| {
-            let text = std::fs::read_to_string(file).ok()?;
+            let text = dog_food_core::read_source(file).ok()?;
             if !text.contains(wanted) {
                 return None;
             }
