@@ -21,6 +21,12 @@ pub struct FunctionMetrics {
     pub start_byte: usize,
     #[serde(skip)]
     pub end_byte: usize,
+    /// Hashes of the parameters and of the whole function, without white
+    /// space: tell apart functions that share a name. Not in reports.
+    #[serde(skip)]
+    pub signature: u64,
+    #[serde(skip)]
+    pub text: u64,
     /// Cyclomatic complexity: 1 + the number of decision points.
     pub complexity: u32,
     /// How many decision points of each category were counted.

@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hasher};
+
 use tree_sitter::{Node, Tree};
 
 use crate::lang::LanguageAnalyzer;
@@ -86,6 +88,10 @@ fn open_scope(
             end_line,
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
+            signature: node
+                .child_by_field_name("parameters")
+                .map_or(0, |list| hash_of(list, src)),
+            text: hash_of(node, src),
             complexity: 1,
             lines: end_line - start_line + 1,
             parameters: parameter_count(node),
@@ -147,6 +153,14 @@ fn leave(node: Node, open: &mut Vec<Scope>, finished: &mut Vec<FunctionMetrics>)
 }
 
 /// Parameters in the `parameters` field, or 1 for `x => x`.
+fn hash_of(node: Node, src: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for word in src[node.byte_range()].split(u8::is_ascii_whitespace) {
+        hasher.write(word);
+    }
+    hasher.finish()
+}
+
 fn parameter_count(node: Node) -> u32 {
     if node.child_by_field_name("parameter").is_some() {
         return 1;

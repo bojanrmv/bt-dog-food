@@ -67,63 +67,43 @@ impl Baseline {
 }
 
 /// Marks rows that are over a limit but no worse than their accepted score as
-/// `Ignored`, and returns how many were accepted.
+/// `Ignored`, and returns how many were accepted. Functions that share a name
+/// share their accepted scores: each score accepts one of them.
 pub fn apply(rows: &mut [Row], baseline: &Baseline, root: &Path) -> usize {
-    let accepted: HashMap<String, u32> = keyed(
-        baseline
-            .functions
-            .iter()
-            .map(|(file, name, score)| (file.clone(), name.as_str(), *score)),
-    );
-    let keys = row_keys(rows, root);
+    let mut accepted: HashMap<(String, String), Vec<u32>> = HashMap::new();
+    for (file, name, score) in &baseline.functions {
+        let key = (file.clone(), stable_name(name));
+        accepted.entry(key).or_default().push(*score);
+    }
+    let mut over: Vec<&mut Row> = rows
+        .iter_mut()
+        .filter(|row| matches!(row.status, Status::Warn | Status::Fail))
+        .collect();
+    over.sort_by_key(|row| std::cmp::Reverse(row.function.complexity));
     let mut count = 0;
-    for (row, key) in rows.iter_mut().zip(keys) {
-        let Some(&score) = accepted.get(&key) else {
+    for row in over {
+        let key = (relative(root, &row.file), stable_name(&row.function.name));
+        let Some(score) = accepted
+            .get_mut(&key)
+            .and_then(|scores| take_for(row.function.complexity, scores))
+        else {
             continue;
         };
-        if matches!(row.status, Status::Warn | Status::Fail) && row.function.complexity <= score {
-            row.status = Status::Ignored;
-            row.baseline = Some(score);
-            count += 1;
-        }
+        row.status = Status::Ignored;
+        row.baseline = Some(score);
+        count += 1;
     }
     count
 }
 
-/// One key per row, in row order: file, stable name and a counter for
-/// functions that share a name, counted in source order.
-fn row_keys(rows: &[Row], root: &Path) -> Vec<String> {
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|&a, &b| {
-        (&rows[a].file, rows[a].function.start_line)
-            .cmp(&(&rows[b].file, rows[b].function.start_line))
-    });
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut keys = vec![String::new(); rows.len()];
-    for index in order {
-        let base = format!(
-            "{}\u{0}{}",
-            relative(root, &rows[index].file),
-            stable_name(&rows[index].function.name)
-        );
-        let count = seen.entry(base.clone()).or_insert(0);
-        *count += 1;
-        keys[index] = format!("{base}#{count}");
-    }
-    keys
-}
-
-/// Keys for baseline entries, which are stored in source order already.
-fn keyed<'a>(entries: impl Iterator<Item = (String, &'a str, u32)>) -> HashMap<String, u32> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    entries
-        .map(|(file, name, score)| {
-            let base = format!("{file}\u{0}{}", stable_name(name));
-            let count = seen.entry(base.clone()).or_insert(0);
-            *count += 1;
-            (format!("{base}#{count}"), score)
-        })
-        .collect()
+/// Takes the lowest of `scores` that accepts `score`.
+fn take_for(score: u32, scores: &mut Vec<u32>) -> Option<u32> {
+    let (at, _) = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, accepted)| **accepted >= score)
+        .min_by_key(|(_, accepted)| **accepted)?;
+    Some(scores.remove(at))
 }
 
 /// `file` relative to `root` with `/` separators, so the baseline works from
@@ -173,6 +153,26 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].baseline, Some(9));
+    }
+
+    #[test]
+    fn overloads_are_accepted_whatever_stands_between_them() {
+        let limits = limits(5, 6);
+        let root = Path::new(".");
+        let overloads =
+            |scores: &[u32]| file(scores.iter().map(|s| function("A.M", *s, &[])).collect());
+        let saved = overloads(&[1, 7, 9]);
+        let baseline = Baseline::from_rows(&run(&saved, &limits).rows, root, 1);
+        let accepted = |scores: &[u32]| {
+            let now = overloads(scores);
+            let mut rows = run(&now, &limits).rows;
+            apply(&mut rows, &baseline, root)
+        };
+        assert_eq!(accepted(&[1, 7, 9]), 2);
+        assert_eq!(accepted(&[9, 1, 7]), 2);
+        // Two accepted scores accept two functions, not a third.
+        assert_eq!(accepted(&[7, 7, 7]), 2);
+        assert_eq!(accepted(&[10, 8]), 1);
     }
 
     #[test]
