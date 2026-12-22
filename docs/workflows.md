@@ -20,7 +20,7 @@ result: Passed with warnings. 1 new or worse function is above the warn limit (5
 
 - **Scope**: `--scope lines` (default) reports functions that contain a changed line; `--scope files` every function in a changed file.
 - **Fair failing**: by default only *new* functions and functions whose score *went up* can fail (`--fail-on new-or-worse`). Old debt you only touched does not block you. `--fail-on touched` counts every reported function.
-- **Matching**: by name, with overloads and lambdas matched in order, so moving code does not count as a change. A renamed function shows as removed plus new.
+- **Matching**: by name; overloads and lambdas that share one by their text, then their parameters, then their order. Moving code does not count as a change. A renamed function shows as removed plus new.
 - **Base**: `--base <branch or commit>`, or `[changes] base` in `dgf.toml`, else `main`, else `master`.
 - **Formats**: `markdown` for a PR comment, `html -o dgf-changes.html` for a before-and-after chart (worse functions first), `sarif` for annotations, `agent` for AI assistants.
 

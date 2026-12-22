@@ -249,8 +249,9 @@ fn previous(
         .unwrap_or_default()
 }
 
-/// Pairs the functions of the old and new version of one file by name and
-/// keeps the touched ones, plus every function that no longer exists.
+/// Pairs the functions of the old and new version of one file (see
+/// [`pair_up`]) and keeps the touched ones, plus every function that no
+/// longer exists.
 pub fn compare(
     file: &str,
     before: &[FunctionMetrics],
@@ -258,37 +259,61 @@ pub fn compare(
     touched: impl Fn(&FunctionMetrics) -> bool,
     limits: Level,
 ) -> Vec<ChangedFunction> {
-    let old: HashMap<String, &FunctionMetrics> = keyed(before).into_iter().collect();
-    let new = keyed(after);
-    let new_keys: HashSet<&String> = new.iter().map(|(key, _)| key).collect();
-    let mut rows: Vec<ChangedFunction> = new
+    let pairs = pair_up(
+        before,
+        after,
+        |f| stable_name(&f.name),
+        &[
+            |old, new| old.text == new.text,
+            |old, new| old.signature == new.signature,
+            |_, _| true,
+        ],
+    );
+    let mut rows: Vec<ChangedFunction> = after
         .iter()
-        .filter(|(_, f)| touched(f))
-        .map(|(key, f)| changed(file, f, old.get(key).map(|b| b.complexity), limits))
+        .zip(&pairs)
+        .filter(|(f, _)| touched(f))
+        .map(|(f, old)| changed(file, f, old.map(|at| before[at].complexity), limits))
         .collect();
-    let mut gone: Vec<&FunctionMetrics> = old
+    let kept: HashSet<usize> = pairs.into_iter().flatten().collect();
+    let mut gone: Vec<&FunctionMetrics> = before
         .iter()
-        .filter(|(key, _)| !new_keys.contains(key))
-        .map(|(_, f)| *f)
+        .enumerate()
+        .filter(|(at, _)| !kept.contains(at))
+        .map(|(_, f)| f)
         .collect();
     gone.sort_by_key(|f| f.start_line);
     rows.extend(gone.into_iter().map(|f| removed(file, f, limits)));
     rows
 }
 
-/// Keys that identify a function across versions: its name, made stable,
-/// plus a counter for overloads and anonymous functions with the same name.
-pub fn keyed(functions: &[FunctionMetrics]) -> Vec<(String, &FunctionMetrics)> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    functions
-        .iter()
-        .map(|f| {
-            let name = stable_name(&f.name);
-            let count = seen.entry(name.clone()).or_insert(0);
-            *count += 1;
-            (format!("{name}#{count}"), f)
-        })
-        .collect()
+/// For each of `new`, the place in `old` of the same function: one with the
+/// same `name`. Overloads and anonymous functions share a name: the first of
+/// `rules` that two of them meet pairs them, in order.
+pub fn pair_up<T>(
+    old: &[T],
+    new: &[T],
+    name: impl Fn(&T) -> String,
+    rules: &[fn(&T, &T) -> bool],
+) -> Vec<Option<usize>> {
+    let mut left: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, item) in old.iter().enumerate() {
+        left.entry(name(item)).or_default().push(at);
+    }
+    let names: Vec<String> = new.iter().map(name).collect();
+    let mut pairs = vec![None; new.len()];
+    for rule in rules {
+        for (at, item) in new.iter().enumerate() {
+            if pairs[at].is_some() {
+                continue;
+            }
+            pairs[at] = left.get_mut(&names[at]).and_then(|same| {
+                let found = same.iter().position(|&o| rule(&old[o], item))?;
+                Some(same.remove(found))
+            });
+        }
+    }
+    pairs
 }
 
 /// Drops the `@line:column` of anonymous functions, which changes whenever
@@ -428,6 +453,28 @@ mod tests {
         let after = [f("C.Add", 2, 1), f("C.Add", 5, 10)];
         let found = changes(&before, &after);
         assert_eq!(found[1], ("C.Add".into(), Change::Worse, Some(3), Some(5)));
+    }
+
+    #[test]
+    fn an_added_overload_is_new_wherever_it_stands() {
+        let source = |body: &str| format!("class C {{\n{body}\n}}");
+        let overload = |of: &str| {
+            format!("int M({of} a, int b) {{ if (b > 1) return 1; return b > 2 ? 2 : 3; }}\n")
+        };
+        let read =
+            |body: &str| dog_food_core::analyze_source(&source(body), Language::CSharp).unwrap();
+        let before = read(&overload("string"));
+        let after = read(&(overload("int") + &overload("string")));
+        let rows = compare("a.cs", &before, &after, |f| f.start_line == 2, LIMITS);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].change, Change::New);
+
+        // An edited overload is still the one with its parameters.
+        let edited = overload("string").replace("return 1;", "return b > 3 ? 1 : 0;");
+        let after = read(&(overload("int") + &edited));
+        let found = changes(&before, &after);
+        assert_eq!(found[0].1, Change::New);
+        assert_eq!(found[1], ("C.M".into(), Change::Worse, Some(3), Some(4)));
     }
 
     #[test]
