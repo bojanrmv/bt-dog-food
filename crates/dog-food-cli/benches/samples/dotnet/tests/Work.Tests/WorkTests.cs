@@ -66,3 +66,31 @@ public class EndlessTests
     [Fact]
     public void Sixteen_takes_four() => Assert.Equal(4, Endless.Halvings(16));
 }
+
+public class FeeTests
+{
+    [Fact]
+    public void Of_every_kind() =>
+        Assert.Equal([12, 27, 25, 53, 100, 100], [
+            Fee.Of(100, false), Fee.Of(100, true), Fee.Of(1000, false),
+            Fee.Of(1000, true), Fee.Of(9000, false), Fee.Of(2200, true)]);
+}
+
+/// Stand for tests that go through a whole application.
+public class CheckoutTests
+{
+    [Fact]
+    public void Pays_for_a_parcel() => Slowly(100);
+
+    [Fact]
+    public void Pays_for_a_letter() => Slowly(20);
+
+    [Fact]
+    public void Pays_for_a_pallet() => Slowly(5000);
+
+    private static void Slowly(int amount)
+    {
+        Thread.Sleep(200);
+        Assert.InRange(Fee.Of(amount, false), 0, 100);
+    }
+}

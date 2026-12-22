@@ -324,7 +324,7 @@ namespace DogFood.Worker
                     Program.RunUntilKilled(File.ReadAllLines(parts[1]), Suite, recorder);
                     break;
                 case "tests":
-                    Program.RunFiltered(tests, File.ReadAllText(parts[1]).Trim(), reach, adapters, recorder);
+                    RunMatching(File.ReadAllText(parts[1]).Trim(), reach, recorder);
                     break;
                 case "list":
                     List(File.ReadAllText(parts[1]).Trim());
@@ -333,6 +333,17 @@ namespace DogFood.Worker
                     Program.Recording(reach, () => Suite.Run(File.ReadAllLines(parts[1]), recorder));
                     break;
             }
+        }
+
+        /// xUnit's own engine tells what fixtures take, which its adapter does not; a filter is the adapter's to apply.
+        private void RunMatching(string filter, string reach, Recorder recorder)
+        {
+            if (Suite is XunitSuite && filter.Length == 0)
+            {
+                Program.Recording(reach, () => Suite.Run(Suite.Names, recorder));
+                return;
+            }
+            Program.RunFiltered(tests, filter, reach, adapters, recorder);
         }
 
         private static string Part(string[] parts, int i)
@@ -363,7 +374,7 @@ namespace DogFood.Worker
             // dgf has the passed tests a plan told it about already.
             foreach (var result in recorder.Results.Where(r => !(r.Passed && recorder.Told.Contains(r.Name))))
             {
-                protocol.WriteLine("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File);
+                protocol.WriteLine("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File + "\t" + result.Setup);
             }
             foreach (var pair in recorder.Activated)
             {
@@ -559,6 +570,8 @@ namespace DogFood.Worker
     {
         public readonly ManualResetEvent Done = new ManualResetEvent(false);
         private readonly Recorder recorder;
+        private readonly Stopwatch between = new Stopwatch();
+        private readonly HashSet<string> collection = new HashSet<string>();
         private bool failed;
 
         public XunitRun(Recorder recorder)
@@ -568,6 +581,7 @@ namespace DogFood.Worker
 
         public bool OnMessage(Xunit.Abstractions.IMessageSinkMessage message)
         {
+            TimeSetup(message);
             switch (message)
             {
                 case Xunit.Abstractions.ITestStarting starting:
@@ -586,6 +600,29 @@ namespace DogFood.Worker
                     break;
             }
             return true;
+        }
+
+        /// The clock runs while a collection does and no test of it.
+        private void TimeSetup(Xunit.Abstractions.IMessageSinkMessage message)
+        {
+            switch (message)
+            {
+                case Xunit.Abstractions.ITestCollectionStarting _:
+                    recorder.Begin();
+                    collection.Clear();
+                    between.Restart();
+                    break;
+                case Xunit.Abstractions.ITestStarting starting:
+                    between.Stop();
+                    collection.Add(XunitSuite.Name(starting.TestCase));
+                    break;
+                case Xunit.Abstractions.ITestFinished _:
+                    between.Start();
+                    break;
+                case Xunit.Abstractions.ITestCollectionFinished _:
+                    recorder.SetUp(collection, between.ElapsedMilliseconds);
+                    break;
+            }
         }
     }
 
@@ -811,6 +848,9 @@ namespace DogFood.Worker
         public bool Passed;
         public long Milliseconds;
         public string File;
+        /// What its test collection takes besides its tests: its fixtures and those of its classes,
+        /// which every run with one of its tests builds. Null when the framework does not tell.
+        public long? Setup;
     }
 
     /// Tells the mutant switches which test runs and which mutant is on in it,
@@ -935,6 +975,27 @@ namespace DogFood.Worker
             result.Passed &= passed;
             result.Milliseconds += Math.Max(milliseconds, since.ElapsedMilliseconds);
             since.Restart();
+        }
+
+        /// The first tests are about to run: what came before is the worker's start, not a test's time.
+        public void Begin()
+        {
+            if (Results.Count == 0)
+            {
+                since.Restart();
+            }
+        }
+
+        public void SetUp(IEnumerable<string> tests, long milliseconds)
+        {
+            Result result;
+            foreach (var test in tests)
+            {
+                if (byName.TryGetValue(test, out result))
+                {
+                    result.Setup = milliseconds;
+                }
+            }
         }
 
         public void RecordAttachments(IList<AttachmentSet> attachmentSets)

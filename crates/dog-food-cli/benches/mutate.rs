@@ -31,7 +31,7 @@ struct Sample {
     about: &'static str,
 }
 
-const SAMPLES: [Sample; 5] = [
+const SAMPLES: [Sample; 6] = [
     Sample {
         name: "hot",
         repository: "dotnet",
@@ -49,6 +49,12 @@ const SAMPLES: [Sample; 5] = [
         repository: "dotnet",
         file: "src/Work/Table.cs",
         about: "C#, tables built once per process",
+    },
+    Sample {
+        name: "choice",
+        repository: "dotnet",
+        file: "src/Work/Fee.cs",
+        about: "C#, a quick test and slow ones reach the same code",
     },
     Sample {
         name: "endless",
