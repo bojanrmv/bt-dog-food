@@ -25,6 +25,7 @@ pub mod log;
 mod node;
 pub mod priority;
 pub mod projects;
+mod queue;
 mod sandbox;
 mod scope;
 mod together;
@@ -36,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use queue::Packed;
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -713,6 +715,11 @@ pub trait Engine: Sync {
     /// ([`attempts`]).
     fn repeats_tests(&self) -> bool {
         false
+    }
+
+    /// How many test runs do their work at once, of the `jobs` there may be.
+    fn places(&self, jobs: usize) -> usize {
+        jobs
     }
 
     /// Whether one run can hold several mutants' runs alone, each in a process
@@ -1847,11 +1854,11 @@ fn test_mutants(
         tried,
     } = if options.no_mix {
         Packed {
-            solo: reached.clone(),
+            solo: reached.iter().copied().collect(),
             ..Packed::default()
         }
     } else {
-        packed(engine, &reached, reach, options, result, &mut killers)?
+        queue::run(engine, &reached, reach, options, result, &mut killers)?
     };
     let confirmed = together::confirm(engine, &survivors, reach, options, result)?;
     solo.retain(|id| !confirmed.contains(id));
@@ -1862,6 +1869,7 @@ fn test_mutants(
     // effect) runs once more in a fresh process, with the mutant on from
     // the start, which is final.
     let mut again = Vec::new();
+    let solo: Vec<usize> = solo.into_iter().collect();
     for (id, run, tag) in runner.solos(&solo, &fresh) {
         if let Some(id) = solo_done(engine, id, run, &tag, reach, result, &mut killers) {
             again.push(id);
@@ -1938,17 +1946,6 @@ fn note_partial(
     }
 }
 
-/// What the packs left: the mutants for solo runs (each once), those of
-/// them that need a fresh process, those that only have to be confirmed as
-/// survivors, and per mutant the tests that ran and passed.
-#[derive(Default)]
-struct Packed {
-    solo: Vec<usize>,
-    fresh: BTreeSet<usize>,
-    survivors: Vec<usize>,
-    tried: HashMap<usize, BTreeSet<String>>,
-}
-
 /// What a pack found for each of its mutants, besides the ones it killed.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Resolved {
@@ -1965,80 +1962,26 @@ struct Resolved {
     fresh: Vec<usize>,
     /// The run hit its time limit in another mutant's test before these
     /// mutants' tests all ran, with the ones that did and passed: they go
-    /// back in the next round's packs.
+    /// back in a later pack.
     cut_short: Vec<(usize, BTreeSet<String>)>,
     /// Tests that leave state behind when they repeat: they carry one mutant
     /// per run from here on.
     leaking: BTreeSet<String>,
 }
 
-/// Runs the reached mutants in packs, in rounds: most fail their quickest
-/// test, so each gets one test first, and each round's survivors their next
-/// untried tests, twice as many each round, so a killed mutant's other tests
-/// never run and the slowest tests only run for what the quick ones miss.
-/// A mutant is a survivor only once every test that reaches it has passed;
-/// one the budget or a failed run cut short keeps no outcome. Returns the
-/// mutants the packs could not decide, for solo runs, each once.
-fn packed(
-    engine: &dyn Engine,
-    reached: &[usize],
-    reach: &Reach,
-    options: &Options,
-    result: &mut RunResult,
-    killers: &mut HashMap<usize, Vec<String>>,
-) -> Result<Packed, String> {
-    let mut solo = BTreeSet::new();
-    let mut fresh = BTreeSet::new();
-    let mut tried: HashMap<usize, BTreeSet<String>> = HashMap::new();
-    let mut cut: HashMap<usize, u32> = HashMap::new();
-    let mut single = BTreeSet::new();
-    let mut survivors = Vec::new();
-    let mut open = reached.to_vec();
-    let mut count = 1;
-    progress(&format!(
-        "{} mutants are reached by tests: first one test each, {} at a time",
-        reached.len(),
-        options.jobs
-    ));
-    while !open.is_empty() {
-        let (next, round, done) = next_round(&open, reach, &tried, count);
-        // No untried test left, and every tried one passed: a survivor.
-        survivors.extend(settle_survivors(engine, done, result));
-        if round.is_empty() {
-            break;
-        }
-        if count > 1 {
-            progress(&format!(
-                "{} survivors so far: up to {count} more tests each",
-                round.len()
-            ));
-        }
-        let resolved = run_packs(engine, &round, &next, &single, options, result, killers)?;
-        single.extend(resolved.leaking);
-        remember_tried(&mut tried, &resolved.passed, &next);
-        solo.extend(resolved.undecided);
-        solo.extend(resolved.fresh.iter().copied());
-        fresh.extend(resolved.fresh);
-        open = resolved.passed;
-        for (id, ran) in resolved.cut_short {
-            let times = cut.entry(id).or_insert(0);
-            *times += 1;
-            if *times > most_cut_short(engine) {
-                solo.insert(id);
-                continue;
-            }
-            tried.entry(id).or_default().extend(ran);
-            open.push(id);
-        }
-        count *= 2;
+impl Resolved {
+    /// What came of `pack`, for the debug log.
+    fn summary(&self, pack: &Pack, timed_out: bool) -> String {
+        let open = self.passed.len() + self.cut_short.len();
+        let undecided = self.undecided.len() + self.fresh.len();
+        format!(
+            "{} tests, {} mutants: {} killed, {open} go on, {undecided} undecided{}",
+            pack.plan.len(),
+            pack.mutants.len(),
+            pack.mutants.len() - open - undecided,
+            if timed_out { " (timed out)" } else { "" }
+        )
     }
-    solo.extend(survivors.iter().copied());
-    Ok(Packed {
-        solo: solo.into_iter().collect(),
-        fresh,
-        survivors,
-        tried,
-    })
 }
 
 /// Mutants with no untried test left, all of whose tried tests passed: survivors,
@@ -2052,7 +1995,7 @@ fn settle_survivors(engine: &dyn Engine, done: Vec<usize>, result: &mut RunResul
     confirm
 }
 
-/// How often a mutant whose pack was cut short goes on in the next round, with
+/// How often a mutant whose pack was cut short goes on in another pack, with
 /// the tests that did run counted. Each timed-out pack gave up on the mutant whose
 /// test was running, so this ends; the limit is for a run that keeps stopping anyway.
 fn most_cut_short(engine: &dyn Engine) -> u32 {
@@ -2060,39 +2003,6 @@ fn most_cut_short(engine: &dyn Engine) -> u32 {
         CUT_SHORT_REPEATING
     } else {
         CUT_SHORT
-    }
-}
-
-/// The next round's tests for the `open` mutants (`count` each, plus the
-/// mutants reached outside any test in the first round), the mutants that
-/// got some, and the ones with no untried test left.
-fn next_round(
-    open: &[usize],
-    reach: &Reach,
-    tried: &HashMap<usize, BTreeSet<String>>,
-    count: usize,
-) -> (Reach, Vec<usize>, Vec<usize>) {
-    let next = Reach {
-        outside: if count == 1 {
-            reach.outside.clone()
-        } else {
-            HashSet::new()
-        },
-        ..next_tests(open, reach, tried, count)
-    };
-    let (round, done) = open
-        .iter()
-        .copied()
-        .partition(|id| next.by_mutant.contains_key(id) || next.outside.contains(id));
-    (next, round, done)
-}
-
-/// The tests the round's `passed` mutants have now passed.
-fn remember_tried(tried: &mut HashMap<usize, BTreeSet<String>>, passed: &[usize], next: &Reach) {
-    for id in passed {
-        if let Some(tests) = next.by_mutant.get(id) {
-            tried.entry(*id).or_default().extend(tests.iter().cloned());
-        }
     }
 }
 
@@ -2150,73 +2060,6 @@ fn record_reach(reached: &[usize], reach: &Reach, result: &mut RunResult) {
     }
 }
 
-/// Packs `mutants` with the tests `reach` gives them and runs the packs.
-/// Mutants reached outside any test, and those of a pack that could not
-/// start, are undecided; a pack the budget skipped leaves its mutants with
-/// nothing.
-fn run_packs(
-    engine: &dyn Engine,
-    mutants: &[usize],
-    reach: &Reach,
-    single: &BTreeSet<String>,
-    options: &Options,
-    result: &mut RunResult,
-    killers: &mut HashMap<usize, Vec<String>>,
-) -> Result<Resolved, String> {
-    let repeating = engine.repeats_tests().then_some(single);
-    let (packs, outside) = pack(mutants, reach, PACK_TESTS, repeating);
-    debug!(
-        "packs",
-        "{} mutants in {} packs, {} to run alone (reached outside any test)",
-        mutants.len() - outside.len(),
-        packs.len(),
-        outside.len()
-    );
-    let mut resolved = Resolved {
-        undecided: outside,
-        ..Resolved::default()
-    };
-    let runner = Runner::new(engine, reach, options)?;
-    for (index, (pack, run)) in packs.iter().zip(runner.packs(&packs)).enumerate() {
-        match run {
-            Ok(Ran::Done(run)) => {
-                let found = resolve(pack, reach, &run, &mut result.outcomes, killers);
-                debug!(
-                    "packs",
-                    "p{index}: {} tests, {} mutants: {} killed, {} undecided, {} for a fresh process{}",
-                    pack.plan.len(),
-                    pack.mutants.len(),
-                    pack.mutants.len()
-                        - found.passed.len()
-                        - found.undecided.len()
-                        - found.fresh.len(),
-                    found.undecided.len(),
-                    found.fresh.len(),
-                    if run.as_ref().is_none_or(|r| r.timed_out) {
-                        " (timed out)"
-                    } else {
-                        ""
-                    }
-                );
-                resolved.passed.extend(found.passed);
-                resolved.undecided.extend(found.undecided);
-                resolved.fresh.extend(found.fresh);
-                resolved.cut_short.extend(found.cut_short);
-                resolved.leaking.extend(found.leaking);
-            }
-            Ok(Ran::Skipped) => debug!("packs", "p{index}: skipped, no time left"),
-            Err(err) => {
-                debug!("packs", "p{index}: could not run: {err}");
-                resolved.undecided.extend(pack.mutants.iter().copied());
-            }
-        }
-    }
-    let (started, again) = runner.finish();
-    result.test_runs += started;
-    result.retries += again;
-    Ok(resolved)
-}
-
 /// What a test that needs a pack to itself costs on top of its own time.
 const NEEDS_A_PACK: Duration = Duration::from_secs(2);
 
@@ -2224,7 +2067,8 @@ const NEEDS_A_PACK: Duration = Duration::from_secs(2);
 /// runner does not tell: about what a warm Vitest run takes to load its files.
 const ONE_MORE_PACK: Duration = Duration::from_millis(500);
 
-/// Up to `count` tests per mutant that it has not `tried`: the cheapest,
+/// Up to `count` tests per mutant that it has not `tried`, or one more than it
+/// has: the cheapest,
 /// where a test costs its time plus one more run for every mutant it already
 /// carries (each one needs a pack of its own). The test that killed the mutant
 /// in an earlier run goes before them.
@@ -2233,7 +2077,7 @@ fn next_tests(
     reach: &Reach,
     tried: &HashMap<usize, BTreeSet<String>>,
     count: usize,
-) -> Reach {
+) -> HashMap<usize, BTreeSet<String>> {
     let none = BTreeSet::new();
     let untried = |id: &usize| -> Vec<&String> {
         let tried = tried.get(id).unwrap_or(&none);
@@ -2261,16 +2105,13 @@ fn next_tests(
             let more = again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0);
             (reach.first.get(&id) != Some(*t), time + alone + more)
         });
-        tests.truncate(count);
+        tests.truncate(count.max(tried.get(&id).map_or(0, BTreeSet::len) + 1));
         for test in &tests {
             *load.entry(*test).or_default() += 1;
         }
         by_mutant.insert(id, tests.into_iter().cloned().collect::<BTreeSet<_>>());
     }
-    Reach {
-        by_mutant,
-        ..reach.clone()
-    }
+    by_mutant
 }
 
 /// Up to three tests that reach `mutant`, with their files: where a test
@@ -2342,22 +2183,14 @@ impl<'a> Runner<'a> {
         })
     }
 
-    fn packs(&self, packs: &[Pack]) -> Vec<Result<Ran<PackRun>, String>> {
-        self.pool.install(|| {
-            packs
-                .par_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let tests: BTreeSet<String> = p.plan.iter().map(|(t, _)| t.clone()).collect();
-                    self.within_budget(
-                        self.timeouts.limit(self.reach, Some(&tests))
-                            + p.repeats.mul_f64(self.timeouts.factor),
-                        |limit| self.engine.pack(p, self.reach, limit, &format!("p{i}")),
-                        |run| run.as_ref().is_none_or(|r| r.timed_out),
-                    )
-                })
-                .collect()
-        })
+    fn pack(&self, pack: &Pack, tag: &str) -> Result<Ran<PackRun>, String> {
+        let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
+        self.within_budget(
+            self.timeouts.limit(self.reach, Some(&tests))
+                + pack.repeats.mul_f64(self.timeouts.factor),
+            |limit| self.engine.pack(pack, self.reach, limit, tag),
+            |run| run.as_ref().is_none_or(|r| r.timed_out),
+        )
     }
 
     /// Each mutant's solo run and the tag of its last run; the mutants in
@@ -2455,25 +2288,22 @@ impl<'a> Runner<'a> {
     }
 }
 
-/// Packs mutants so that within a pack no test carries two mutants, filling
-/// the biggest mutants first. Mutants reached outside tests run solo. Where the
-/// runner repeats tests, `repeating` names the ones that cannot: the others may
-/// carry several mutants.
+/// Packs mutants with their `planned` tests so that within a pack no test
+/// carries two mutants, filling the biggest mutants first. Where the runner
+/// repeats tests, `repeating` names the ones that cannot: the others may carry
+/// several mutants.
 fn pack(
     mutants: &[usize],
+    planned: &HashMap<usize, BTreeSet<String>>,
     reach: &Reach,
     max_tests: usize,
     repeating: Option<&BTreeSet<String>>,
-) -> (Vec<Pack>, Vec<usize>) {
-    let mut ordered: Vec<usize> = mutants
-        .iter()
-        .copied()
-        .filter(|id| !reach.outside.contains(id))
-        .collect();
-    ordered.sort_by_key(|id| std::cmp::Reverse(reach.by_mutant.get(id).map_or(0, BTreeSet::len)));
+) -> Vec<Pack> {
+    let mut ordered = mutants.to_vec();
+    ordered.sort_by_key(|id| std::cmp::Reverse(planned[id].len()));
     let mut packs: Vec<Pack> = Vec::new();
     for id in ordered {
-        let tests = &reach.by_mutant[&id];
+        let tests = &planned[&id];
         let fits = |p: &&mut Pack| {
             p.used.len() + tests.len() <= max_tests
                 && match repeating {
@@ -2491,12 +2321,7 @@ fn pack(
         };
         place(&mut packs[index], id, tests, reach);
     }
-    let solo = mutants
-        .iter()
-        .copied()
-        .filter(|id| reach.outside.contains(id))
-        .collect();
-    (packs, solo)
+    packs
 }
 
 /// Whether `tests` can join `pack` without a test that can leave state behind
@@ -2535,7 +2360,7 @@ fn place(pack: &mut Pack, id: usize, tests: &BTreeSet<String>, reach: &Reach) {
 /// test).
 fn resolve(
     pack: &Pack,
-    reach: &Reach,
+    planned: &BTreeMap<usize, BTreeSet<String>>,
     run: &PackRun,
     outcomes: &mut HashMap<usize, Outcome>,
     killers: &mut HashMap<usize, Vec<String>>,
@@ -2552,7 +2377,7 @@ fn resolve(
         ..Resolved::default()
     };
     for &id in &pack.mutants {
-        match pack_verdict(&reach.by_mutant[&id], id, results) {
+        match pack_verdict(&planned[&id], id, results) {
             PackVerdict::Decided(outcome, killed_by) => {
                 outcomes.insert(id, outcome);
                 killers.insert(id, killed_by);
@@ -2624,7 +2449,34 @@ fn unreported(tests: &BTreeSet<String>, id: usize, results: &TestResults) -> Pac
 
 #[cfg(test)]
 mod tests {
+    use super::queue::run as packed;
     use super::*;
+
+    /// The packs of `mutants` with every test that reaches them, and the
+    /// mutants that run alone.
+    fn pack(
+        mutants: &[usize],
+        reach: &Reach,
+        max_tests: usize,
+        repeating: Option<&BTreeSet<String>>,
+    ) -> (Vec<Pack>, Vec<usize>) {
+        let (alone, packed): (Vec<usize>, Vec<usize>) =
+            mutants.iter().partition(|id| reach.outside.contains(id));
+        let packs = super::pack(&packed, &reach.by_mutant, reach, max_tests, repeating);
+        (packs, alone)
+    }
+
+    /// What `run` says about `pack`, whose plan is every test that reaches it.
+    fn resolve(
+        pack: &Pack,
+        reach: &Reach,
+        run: &PackRun,
+        outcomes: &mut HashMap<usize, Outcome>,
+        killers: &mut HashMap<usize, Vec<String>>,
+    ) -> Resolved {
+        let tests = reach.by_mutant.clone().into_iter().collect();
+        super::resolve(pack, &tests, run, outcomes, killers)
+    }
 
     fn reach(entries: &[(usize, &[&str])]) -> Reach {
         Reach {
@@ -3102,8 +2954,8 @@ mod tests {
         let mut result = RunResult::default();
         let mut killers = HashMap::new();
         let packed = packed(&fake, &[4], &reach, &options, &mut result, &mut killers).unwrap();
-        // Once in the solo list, and no round after the one that timed out.
-        assert_eq!(packed.solo, [4]);
+        // Once in the solo list, and no pack after the one that timed out.
+        assert_eq!(packed.solo, BTreeSet::from([4]));
         assert_eq!(fake.calls(), ["p0 A", "p0 B,C"]);
         // Its first test passed, but it is not a survivor until every test has.
         assert!(!result.outcomes.contains_key(&4));
@@ -3141,6 +2993,64 @@ mod tests {
         assert_eq!(fake.calls(), ["p0 A,B", "s1-fresh mutant 1 fresh"]);
     }
 
+    /// What `fake` ran for mutants 1 and 2, with two places. Mutant 1 cannot
+    /// share a pack with 2 at first: both have only the test `A` to begin with.
+    fn calls_with_two_places(fake: &Fake, entries: &[(usize, &[&str])]) -> Packed {
+        let reach = timed_reach(entries);
+        let mut options = options(std::path::Path::new("."));
+        options.jobs = 2;
+        let ids: Vec<usize> = entries.iter().map(|(id, _)| *id).collect();
+        let (mut result, mut killers) = (RunResult::default(), HashMap::new());
+        packed(fake, &ids, &reach, &options, &mut result, &mut killers).unwrap()
+    }
+
+    #[test]
+    fn a_slow_pack_does_not_hold_back_the_others() {
+        // Mutant 1's test ends only once mutant 2 has been through all of its.
+        let (sender, last_of_2) = std::sync::mpsc::channel();
+        let last_of_2 = std::sync::Mutex::new(last_of_2);
+        let waited = std::time::Duration::from_secs(20);
+        let fake = Fake {
+            pack: Box::new(move |pack| {
+                let tests: Vec<&str> = pack.plan.iter().map(|(t, _)| t.as_str()).collect();
+                if pack.mutants == [1] {
+                    let ended = last_of_2.lock().unwrap().recv_timeout(waited);
+                    ended.expect("mutant 2 goes on meanwhile");
+                } else if tests.contains(&"C") {
+                    sender.send(()).unwrap();
+                }
+                Ok(Some(passed(&tests)))
+            }),
+            solo: Box::new(|_| Ok((TestRun::Passed, TestResults::default()))),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let left = calls_with_two_places(&fake, &[(1, &["A"]), (2, &["A", "B", "C"])]);
+        assert!(left.solo.is_empty());
+        assert_eq!(left.tried[&2], set(&["A", "B", "C"]));
+    }
+
+    #[test]
+    fn mutants_that_wait_for_a_place_go_in_one_pack() {
+        let fake = Fake {
+            pack: Box::new(|pack| {
+                let tests: Vec<&str> = pack.plan.iter().map(|(t, _)| t.as_str()).collect();
+                Ok(Some(passed(&tests)))
+            }),
+            solo: Box::new(|_| Ok((TestRun::Passed, TestResults::default()))),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let reach = timed_reach(&[(1, &["A", "C"]), (2, &["A", "D"])]);
+        let mut reach = reach;
+        // Running A again costs nothing, so both start with it.
+        reach.again.insert("A".into(), Duration::ZERO);
+        let (mut result, mut killers) = (RunResult::default(), HashMap::new());
+        let options = options(std::path::Path::new("."));
+        packed(&fake, &[1, 2], &reach, &options, &mut result, &mut killers).unwrap();
+        assert_eq!(fake.calls(), ["p0 A", "p0 A", "p0 C,D"]);
+    }
+
     #[test]
     fn a_mutant_survives_only_once_every_test_that_reaches_it_passed() {
         let fake = Fake {
@@ -3173,7 +3083,7 @@ mod tests {
         assert_eq!(result.outcomes[&1], Outcome::Survived);
         assert_eq!(result.outcomes[&2], Outcome::Killed);
         assert_eq!(killers[&2], ["B"]);
-        // Round 1 spreads the load (1 gets A, 2 gets B) in one pack; 2 is
+        // The first pack spreads the load (1 gets A, 2 gets B) in one pack; 2 is
         // killed there, and only 1 goes on to its other test.
         assert_eq!(fake.calls(), ["p0 A,B", "p0 B"]);
     }
@@ -3236,7 +3146,7 @@ mod tests {
             .insert("Slow".into(), Duration::from_millis(200));
         let on_quick = |reach: &Reach| {
             let first = next_tests(&[0, 1, 2], reach, &HashMap::new(), 1);
-            let tests = first.by_mutant.values();
+            let tests = first.values();
             tests.filter(|tests| tests.contains("Quick")).count()
         };
         assert_eq!(on_quick(&reach), 2, "not told: half a second");
@@ -3259,8 +3169,8 @@ mod tests {
         // A test that is gone changes nothing.
         reach.first.insert(1, "removed".into());
         let next = next_tests(&[1, 2], &reach, &HashMap::new(), 1);
-        assert_eq!(next.by_mutant[&1], set(&["quick"]));
-        assert_eq!(next.by_mutant[&2], set(&["slow"]));
+        assert_eq!(next[&1], set(&["quick"]));
+        assert_eq!(next[&2], set(&["slow"]));
     }
 
     #[test]
@@ -3306,10 +3216,10 @@ mod tests {
         both.times
             .insert("a".to_string(), Duration::from_millis(50));
         let first = next_tests(&[0], &both, &HashMap::new(), 1);
-        assert!(first.by_mutant[&0].contains("q"), "the quickest, normally");
+        assert!(first[&0].contains("q"), "the quickest, normally");
         both.queuing.insert("q".to_string());
         let first = next_tests(&[0], &both, &HashMap::new(), 1);
-        assert!(first.by_mutant[&0].contains("a"));
+        assert!(first[&0].contains("a"));
     }
 
     #[test]
@@ -3457,24 +3367,24 @@ mod tests {
             .times
             .insert("Other".into(), Duration::from_millis(20));
         let first = next_tests(&[0, 1, 2, 3], &reach, &HashMap::new(), 1);
-        let one = |id: usize| first.by_mutant[&id].iter().next().unwrap().clone();
+        let one = |id: usize| first[&id].iter().next().unwrap().clone();
         // Mutant 2 has only Fast; 0 and 1 share Fast too (half a second per
         // mutant is far less than the slow test); 3 takes Other.
-        assert!(first.by_mutant.values().all(|tests| tests.len() == 1));
+        assert!(first.values().all(|tests| tests.len() == 1));
         assert_eq!(one(2), "Fast");
         assert_eq!(one(0), "Fast");
         assert_eq!(one(3), "Other");
-        // The survivors' next round: only tests they have not tried.
-        let tried = first.by_mutant.clone();
+        // What the survivors get next: only tests they have not tried.
+        let tried = first.clone();
         let rest = next_tests(&[0, 2, 3], &reach, &tried, 2);
-        assert_eq!(rest.by_mutant[&0], BTreeSet::from(["Slow".to_string()]));
-        assert!(!rest.by_mutant.contains_key(&2), "nothing left for 2");
-        assert_eq!(rest.by_mutant[&3], BTreeSet::from(["Slow".to_string()]));
+        assert_eq!(rest[&0], BTreeSet::from(["Slow".to_string()]));
+        assert!(!rest.contains_key(&2), "nothing left for 2");
+        assert_eq!(rest[&3], BTreeSet::from(["Slow".to_string()]));
         // Two at once, cheapest first.
         let both = next_tests(&[3], &reach, &HashMap::new(), 2);
-        assert_eq!(both.by_mutant[&3].len(), 2);
+        assert_eq!(both[&3].len(), 2);
         assert_eq!(
-            next_tests(&[3], &reach, &HashMap::new(), 1).by_mutant[&3],
+            next_tests(&[3], &reach, &HashMap::new(), 1)[&3],
             BTreeSet::from(["Other".to_string()])
         );
     }
@@ -3507,7 +3417,7 @@ mod tests {
         );
         assert_eq!(outcomes[&0], Outcome::Killed);
         assert_eq!(killers[&0], ["B"]);
-        // 1 passed its planned test: not a survivor yet, that is the round's call.
+        // 1 passed its planned test: not a survivor yet, it may have more.
         assert!(!outcomes.contains_key(&1));
         assert_eq!(
             found,
