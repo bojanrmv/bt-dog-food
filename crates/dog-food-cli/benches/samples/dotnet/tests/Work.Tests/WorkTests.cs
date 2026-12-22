@@ -92,5 +92,6 @@ public class CheckoutTests
     {
         Thread.Sleep(200);
         Assert.InRange(Fee.Of(amount, false), 0, 100);
+        Assert.InRange(Quote.Of(amount, 2), -1_000_000, 1_000_000);
     }
 }

@@ -10,6 +10,10 @@
 //!   since any new or changed test might kill it;
 //! - did not compile: nothing more.
 //!
+//! A result that no longer holds still saves work: a survivor skips the tests
+//! that passed with it and did not change ([`super::evidence`]), and a killed
+//! mutant tries the test that killed it first.
+//!
 //! It does not notice a change in other
 //! production code that makes a killing test miss the mutant; `--no-cache`
 //! tests everything again.
@@ -120,6 +124,12 @@ struct CachedMutant {
     /// testing it once more would say the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rechecked: bool,
+    /// Killed: the quickest test that did it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    killer: Option<String>,
+    /// Survived: prints of the tests that passed with it, by test file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    passed: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,9 +156,17 @@ impl CachedMutant {
     }
 }
 
-/// What a run learned about the mutants it killed: the repository files of
-/// the tests that killed each one (empty when a test's file is unknown).
-pub type KilledBy = HashMap<usize, Vec<String>>;
+/// What a run learned about its mutants besides their outcomes.
+#[derive(Debug, Default)]
+pub struct Learned {
+    /// Killed mutants: the repository files of the tests that killed each one
+    /// (empty when a test's file is unknown).
+    pub killed_by: HashMap<usize, Vec<String>>,
+    /// Killed mutants: the quickest test that did it.
+    pub killer: HashMap<usize, String>,
+    /// Survivors: prints of the tests that passed with each one, by test file.
+    pub passed: HashMap<usize, Vec<u64>>,
+}
 
 impl Cache {
     /// The cache in `dir`; empty when there is none or it has another format.
@@ -190,8 +208,28 @@ impl Cache {
             .collect()
     }
 
+    /// What earlier runs learned about the mutants of `targets`, whether or
+    /// not their results still hold.
+    pub fn earlier(&mut self, targets: &[&Target], scope: &Scope) -> Learned {
+        let mut learned = Learned::default();
+        for (id, cached) in self.known(targets, scope) {
+            learned.killer.extend(cached.killer.map(|k| (id, k)));
+            if !cached.passed.is_empty() {
+                learned.passed.insert(id, cached.passed);
+            }
+        }
+        learned
+    }
+
     /// The cached results that still hold, by mutant id.
     fn hits(&mut self, targets: &[&Target], scope: &Scope) -> HashMap<usize, CachedMutant> {
+        let mut known = self.known(targets, scope);
+        known.retain(|_, c| c.holds(scope));
+        known
+    }
+
+    /// The cached results for the same mutants of the same code, by mutant id.
+    fn known(&mut self, targets: &[&Target], scope: &Scope) -> HashMap<usize, CachedMutant> {
         let mut found = HashMap::new();
         for target in targets {
             let Some((key, start)) = identify(target, &scope.root) else {
@@ -206,11 +244,7 @@ impl Cache {
                         && c.mutator == mutant.mutator
                         && c.replacement == mutant.replacement
                 });
-                found.extend(
-                    cached
-                        .filter(|c| c.holds(scope))
-                        .map(|c| (mutant.id, c.clone())),
-                );
+                found.extend(cached.map(|c| (mutant.id, c.clone())));
             }
             self.touched.insert(key);
         }
@@ -223,7 +257,7 @@ impl Cache {
         targets: &[&Target],
         scope: &Scope,
         outcomes: &HashMap<usize, Outcome>,
-        killed_by: &KilledBy,
+        learned: &Learned,
         reached: &HashMap<usize, BTreeSet<String>>,
         reached_tests: &HashMap<usize, Vec<String>>,
     ) {
@@ -241,8 +275,10 @@ impl Cache {
                         m,
                         outcome,
                         scope,
-                        killed_by.get(&m.id),
+                        learned.killed_by.get(&m.id),
                     );
+                    entry.killer = learned.killer.get(&m.id).cloned();
+                    entry.passed = learned.passed.get(&m.id).cloned().unwrap_or_default();
                     entry.reached = reached
                         .get(&m.id)
                         .map(|files| files.iter().cloned().collect())
@@ -377,6 +413,8 @@ fn cached(
         reached: Vec::new(),
         reached_tests: Vec::new(),
         rechecked: false,
+        killer: None,
+        passed: Vec::new(),
     }
 }
 
@@ -588,7 +626,11 @@ mod tests {
             "class C {\n  int F(int a) { return a + 1; }\n}\n",
         );
         let outcomes = HashMap::from([(0, Outcome::Killed)]);
-        let killers = KilledBy::from([(0, vec!["ShopTests.cs".to_string()])]);
+        let killers = Learned {
+            killed_by: HashMap::from([(0, vec!["ShopTests.cs".to_string()])]),
+            killer: HashMap::from([(0, "T.A".to_string())]),
+            ..Learned::default()
+        };
         let mut cache = Cache::load(&dir);
         let reached = HashMap::from([(0, BTreeSet::from(["ShopTests.cs".to_string()]))]);
         cache.store(
@@ -629,6 +671,37 @@ mod tests {
         assert!(cache
             .lookup(&[&target], &scope(root.path(), 1, 2))
             .is_empty());
+        // The test to try first is still known.
+        let earlier = cache.earlier(&[&target], &scope(root.path(), 1, 2));
+        assert_eq!(earlier.killer, killers.killer);
+    }
+
+    #[test]
+    fn what_a_survivor_passed_is_known_after_its_result_no_longer_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let source = "class C {\n  int F(int a) { return a + 1; }\n}\n";
+        let target = target(root.path(), "Shop.cs", source);
+        let learned = Learned {
+            passed: HashMap::from([(0, vec![5, 6])]),
+            ..Learned::default()
+        };
+        let mut cache = Cache::load(&dir);
+        cache.store(
+            &[&target],
+            &scope(root.path(), 1, 7),
+            &HashMap::from([(0, Outcome::Survived)]),
+            &learned,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        cache.save().unwrap();
+        let mut cache = Cache::load(&dir);
+        let changed = scope(root.path(), 1, 8);
+        assert!(cache.lookup(&[&target], &changed).is_empty());
+        assert_eq!(cache.earlier(&[&target], &changed).passed, learned.passed);
+        let other = target_with(&target, "class C {\n  int F(int a) { return a + 2; }\n}\n");
+        assert!(cache.earlier(&[&other], &changed).passed.is_empty());
     }
 
     #[test]
@@ -646,7 +719,7 @@ mod tests {
             &[&target],
             &scope(root.path(), 1, 7),
             &outcomes,
-            &KilledBy::new(),
+            &Learned::default(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -682,7 +755,7 @@ mod tests {
                 &[&target],
                 &scope(root.path(), 1, test_set),
                 &survived,
-                &KilledBy::new(),
+                &Learned::default(),
                 &HashMap::new(),
                 &HashMap::new(),
             )
@@ -719,7 +792,7 @@ mod tests {
             &[&target],
             &scope(root.path(), 1, 7),
             &crashed,
-            &KilledBy::new(),
+            &Learned::default(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -743,7 +816,7 @@ mod tests {
             &[&target],
             &scope(root.path(), 1, 7),
             &crashed,
-            &KilledBy::new(),
+            &Learned::default(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -819,7 +892,7 @@ mod tests {
             &[&one],
             &scope,
             &HashMap::from([(0, Outcome::Survived)]),
-            &KilledBy::new(),
+            &Learned::default(),
             &HashMap::new(),
             &HashMap::new(),
         );
@@ -827,7 +900,7 @@ mod tests {
             &[&two],
             &scope,
             &HashMap::from([(1, Outcome::NoCoverage)]),
-            &KilledBy::new(),
+            &Learned::default(),
             &HashMap::new(),
             &HashMap::new(),
         );
