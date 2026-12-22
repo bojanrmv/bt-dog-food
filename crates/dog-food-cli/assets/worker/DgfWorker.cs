@@ -39,6 +39,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Adapter;
 using Microsoft.VisualStudio.TestPlatform.ObjectModel.Logging;
@@ -110,7 +111,8 @@ namespace DogFood.Worker
         /// failed test runs again with no mutant. One that fails again was
         /// failed by state this process carries (a static built with an
         /// earlier mutant on, a cached value), so no kill of this request can
-        /// be trusted: every failed test is reported polluted.
+        /// be trusted: every failed test is reported polluted. A test that
+        /// passed again right after it failed (see `Checked`) needs no more.
         internal static void RunPlan(string[] lines, bool check, Suite suite, Recorder recorder)
         {
             var plan = new Dictionary<string, int>();
@@ -122,6 +124,7 @@ namespace DogFood.Worker
             var activated = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
             recorder.Plan = plan;
             recorder.PlanActivated = activated;
+            recorder.Checks = check;
             try
             {
                 Switches.Plan(plan, activated);
@@ -137,7 +140,7 @@ namespace DogFood.Worker
                 recorder.Tell = null;
             }
             recorder.Activated.AddRange(activated.Keys);
-            var failed = recorder.Results.Where(r => !r.Passed).Select(r => r.Name).ToList();
+            var failed = recorder.Results.Where(r => !r.Passed && !recorder.Confirmed.Contains(r.Name)).Select(r => r.Name).ToList();
             if (check && FailWithoutMutants(failed, suite))
             {
                 recorder.Polluted.AddRange(failed);
@@ -433,8 +436,8 @@ namespace DogFood.Worker
 
         private void Reply(Recorder recorder)
         {
-            // dgf has the passed tests a plan told it about already.
-            foreach (var result in recorder.Results.Where(r => !(r.Passed && recorder.Told.Contains(r.Name))))
+            // dgf has the tests a plan told it about already.
+            foreach (var result in recorder.Results.Where(r => !recorder.Told.Contains(r.Name)))
             {
                 protocol.WriteLine("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File + "\t" + result.Setup);
             }
@@ -600,7 +603,7 @@ namespace DogFood.Worker
 
         public override void Run(IEnumerable<string> names, Recorder recorder)
         {
-            var chosen = names.Where(byName.ContainsKey).SelectMany(n => byName[n]).ToList();
+            var chosen = names.Where(byName.ContainsKey).SelectMany(n => byName[n]).Select(test => Checked.Of(test, recorder)).ToList();
             if (chosen.Count == 0)
             {
                 return;
@@ -612,6 +615,73 @@ namespace DogFood.Worker
             options.SetValue("xunit.execution.MaxParallelThreads", (int?)1);
             executor.RunTests(chosen, sink, options);
             sink.Done.WaitOne();
+        }
+    }
+
+    /// A test that runs again, with no mutant on, as soon as it failed with one: in the same class
+    /// and collection fixtures, which can take far longer to build than the test. When it fails
+    /// again, the fixtures may carry what the mutant did to them, and the kill check with new ones decides.
+    internal sealed class Checked : Xunit.Sdk.IXunitTestCase
+    {
+        private readonly Xunit.Sdk.IXunitTestCase test;
+        private readonly Recorder recorder;
+
+        private Checked(Xunit.Sdk.IXunitTestCase test, Recorder recorder)
+        {
+            this.test = test;
+            this.recorder = recorder;
+        }
+
+        public static Xunit.Abstractions.ITestCase Of(Xunit.Abstractions.ITestCase test, Recorder recorder) =>
+            recorder.Checks && test is Xunit.Sdk.IXunitTestCase known ? new Checked(known, recorder) : test;
+
+        public async Task<Xunit.Sdk.RunSummary> RunAsync(Xunit.Abstractions.IMessageSink diagnostics, Xunit.Sdk.IMessageBus bus, object[] arguments, Xunit.Sdk.ExceptionAggregator errors, CancellationTokenSource stop)
+        {
+            var name = XunitSuite.Name(test);
+            if (recorder.Confirmed.Contains(name))
+            {
+                // A row before this one killed the mutant.
+                return new Xunit.Sdk.RunSummary();
+            }
+            var broken = errors.HasExceptions;
+            var ran = await test.RunAsync(diagnostics, bus, arguments, errors, stop);
+            if (ran.Failed > 0 && !broken)
+            {
+                var again = await test.RunAsync(diagnostics, new Unheard(), arguments, new Xunit.Sdk.ExceptionAggregator(), stop);
+                if (again.Failed == 0)
+                {
+                    recorder.Confirm(name);
+                }
+            }
+            return ran;
+        }
+
+        public Exception InitializationException => test.InitializationException;
+        public Xunit.Abstractions.IMethodInfo Method => test.Method;
+        public int Timeout => test.Timeout;
+        public string DisplayName => test.DisplayName;
+        public string SkipReason => test.SkipReason;
+        public Xunit.Abstractions.ISourceInformation SourceInformation
+        {
+            get => test.SourceInformation;
+            set => test.SourceInformation = value;
+        }
+        public Xunit.Abstractions.ITestMethod TestMethod => test.TestMethod;
+        public object[] TestMethodArguments => test.TestMethodArguments;
+        public Dictionary<string, List<string>> Traits => test.Traits;
+        public string UniqueID => test.UniqueID;
+
+        public void Deserialize(Xunit.Abstractions.IXunitSerializationInfo info) => test.Deserialize(info);
+
+        public void Serialize(Xunit.Abstractions.IXunitSerializationInfo info) => test.Serialize(info);
+
+        private sealed class Unheard : Xunit.Sdk.IMessageBus
+        {
+            public bool QueueMessage(Xunit.Abstractions.IMessageSinkMessage message) => true;
+
+            public void Dispose()
+            {
+            }
         }
     }
 
@@ -989,7 +1059,11 @@ namespace DogFood.Worker
         /// The plan's mutant for each test, and the "test<TAB>mutant id" pairs that took effect so far.
         public Dictionary<string, int> Plan;
         public System.Collections.Concurrent.ConcurrentDictionary<string, bool> PlanActivated;
-        /// The passed tests dgf already has the result of.
+        /// Whether a failed test runs again at once.
+        public bool Checks;
+        /// Failed tests that passed again at once with no mutant on: their mutants are killed.
+        public readonly HashSet<string> Confirmed = new HashSet<string>();
+        /// The tests dgf already has the result of.
         public readonly HashSet<string> Told = new HashSet<string>();
         /// The test whose results are coming in.
         private string open;
@@ -1029,15 +1103,31 @@ namespace DogFood.Worker
                 Tell("failed\t" + result.Name);
                 return;
             }
-            if (!Told.Add(result.Name))
+            if (Told.Add(result.Name))
             {
-                return;
+                TellResult(result);
             }
+        }
+
+        /// The failure of `test` is its mutant's: dgf gets the result at once.
+        public void Confirm(string test)
+        {
+            Confirmed.Add(test);
+            Result result;
+            if (Tell != null && byName.TryGetValue(test, out result) && Told.Add(test))
+            {
+                open = null;
+                TellResult(result);
+            }
+        }
+
+        private void TellResult(Result result)
+        {
             if (TookEffect(result.Name))
             {
                 Tell("activated\t" + result.Name + "\t" + Plan[result.Name]);
             }
-            Tell("result\t" + result.Name + "\tpassed\t" + result.Milliseconds + "\t" + result.File);
+            Tell("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File);
         }
 
         /// The result of the test whose results were coming in, while dgf is told.

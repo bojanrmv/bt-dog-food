@@ -309,6 +309,9 @@ fn mutation_runs_on_a_dotnet_solution() {
         "killed"
     );
     assert_eq!(outcome(&first, "Unused.Twice", 5, "*"), "no-coverage");
+    // Its test fails with its class fixture used before, mutant or not: only
+    // the kill check with a new fixture can tell that the mutant did it.
+    assert_eq!(outcome(&first, "Stock.Sell", 8, "+= -> -="), "killed");
     // The gate never opens and the test waits without using the processor:
     // stopped at its time limit, and the mutants packed with it keep their
     // verdicts (the others asserted here ran in the same packs).
