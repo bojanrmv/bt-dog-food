@@ -6,7 +6,8 @@
 // nothing per framework.
 //
 // Requests, one per line on standard input:
-//   plan<TAB>file[<TAB>nocheck]   file of "test<TAB>mutant id" lines: run those tests, each with its mutant;
+//   plan<TAB>file[<TAB>nocheck]   file of "test<TAB>mutant id:limit" lines: run those tests, each with its mutant,
+//                                 which is stopped once the test reached it more often than the limit;
 //                                 then run the failed tests again with no mutant (the kill check), unless
 //                                 "nocheck": a test that fails again was failed by state the process
 //                                 carries, not by its mutant
@@ -26,7 +27,8 @@
 // While a plan runs, "running<TAB>test" says a test started, and a passed test's result (after its
 // "activated" line, if its mutant took effect) comes as soon as the next test starts, so a run
 // stopped at its time limit keeps what it reported; a failed test's result waits for the kill check,
-// and "failed<TAB>test" says it is over.
+// and "failed<TAB>test" says it is over. "activated<TAB>test<TAB>mutant id<TAB>endless" says at once
+// that a mutant went over its limit.
 // A request that takes a while also gets "alive<TAB>seconds<TAB>results so far<TAB>running test<TAB>threads
 // <TAB>queued work items<TAB>working set<TAB>gen 2 collections" every 5 seconds, for the debug log.
 using System;
@@ -112,14 +114,10 @@ namespace DogFood.Worker
         internal static void RunPlan(string[] lines, bool check, Suite suite, Recorder recorder)
         {
             var plan = new Dictionary<string, int>();
+            var limits = new Dictionary<string, int>();
             foreach (var row in lines)
             {
-                var tab = row.LastIndexOf('\t');
-                int id;
-                if (tab > 0 && int.TryParse(row.Substring(tab + 1), out id))
-                {
-                    plan[row.Substring(0, tab)] = id;
-                }
+                ReadRow(row, plan, limits);
             }
             var activated = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
             recorder.Plan = plan;
@@ -127,12 +125,14 @@ namespace DogFood.Worker
             try
             {
                 Switches.Plan(plan, activated);
+                Switches.Limit(limits, recorder.Tell);
                 suite.Run(plan.Keys, recorder);
             }
             finally
             {
                 recorder.End();
                 Switches.Plan(null, null);
+                Switches.Limit(null, null);
                 recorder.Close();
                 recorder.Tell = null;
             }
@@ -141,6 +141,24 @@ namespace DogFood.Worker
             if (check && FailWithoutMutants(failed, suite))
             {
                 recorder.Polluted.AddRange(failed);
+            }
+        }
+
+        /// Takes in one line of a plan: "test<TAB>mutant id:limit".
+        private static void ReadRow(string row, Dictionary<string, int> plan, Dictionary<string, int> limits)
+        {
+            var tab = row.LastIndexOf('\t');
+            var numbers = row.Substring(tab + 1).Split(':');
+            int id;
+            int limit;
+            if (tab <= 0 || !int.TryParse(numbers[0], out id))
+            {
+                return;
+            }
+            plan[row.Substring(0, tab)] = id;
+            if (numbers.Length > 1 && int.TryParse(numbers[1], out limit))
+            {
+                limits[row.Substring(0, tab)] = limit;
             }
         }
 
@@ -630,14 +648,16 @@ namespace DogFood.Worker
     /// has its own copy of them, so the arrays are shared through AppDomain data.
     internal static class Switches
     {
-        private static readonly int[] Signal = { 0, -1, -1 };
-        private static readonly object[] State = new object[6];
+        private static readonly int[] Signal = new int[64];
+        private static readonly object[] State = new object[8];
 
         /// Before the tests load. A worker started with one mutant on keeps it on.
         public static void Share()
         {
             int id;
             Signal[1] = int.TryParse(Environment.GetEnvironmentVariable("DGF_MUTANT"), out id) ? id : -1;
+            Signal[2] = -1;
+            Signal[33] = int.MaxValue;
             State[4] = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
             AppDomain.CurrentDomain.SetData("DgfSignal", Signal);
             AppDomain.CurrentDomain.SetData("DgfState", State);
@@ -656,6 +676,27 @@ namespace DogFood.Worker
             State[0] = plan;
         }
 
+        /// How often each test may reach its mutant, and who hears of one that was stopped (once each).
+        public static void Limit(Dictionary<string, int> limits, Action<string> tell)
+        {
+            var told = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
+            State[6] = limits;
+            State[7] = tell == null ? null : new Action<string>(line =>
+            {
+                if (told.TryAdd(line, true))
+                {
+                    tell("activated\t" + line);
+                }
+            });
+        }
+
+        private static int LimitOf(string test)
+        {
+            var limits = State[6] as Dictionary<string, int>;
+            int limit;
+            return limits != null && test != null && limits.TryGetValue(test, out limit) ? limit : int.MaxValue;
+        }
+
         public static string Test
         {
             get => State[3] as string;
@@ -669,6 +710,8 @@ namespace DogFood.Worker
             set
             {
                 Signal[2] = -1;
+                Signal[32] = 0;
+                Signal[33] = LimitOf(Test);
                 Volatile.Write(ref Signal[1], value);
             }
         }

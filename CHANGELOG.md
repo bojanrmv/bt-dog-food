@@ -8,6 +8,7 @@ Faster:
 
 - `dgf mutate --run` on C#: code that runs many times in a test (loops, parsers) is tested several times faster with xUnit v2 and MSTest, because asking which mutant is on now takes about a nanosecond instead of a few hundred. The run that finds which tests reach which mutants is faster too.
 - `dgf mutate --run` on C# with xUnit v2: a mutant's first test is the quick one more often. A test that has mutants already counted as half a second slower for each; now it counts as what running it again takes, fixtures included.
+- `dgf mutate --run`: a mutant that loops forever is stopped in milliseconds instead of at its time limit (5 s or more), when the mutated code itself is in the loop: once a test has reached it a million times, and at least a hundred times as often as without mutants. It is a *timeout* as before. Loops that do not pass the mutated code, waits, and mutants in code that runs outside any test keep the time limit.
 
 ## 0.1.10
 

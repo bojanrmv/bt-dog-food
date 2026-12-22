@@ -27,7 +27,7 @@ mutation score 14% · 3 killed, 5 survived, 14 no tests, 0 timeout, 0 did not co
 | Outcome | Meaning | In the score |
 | --- | --- | --- |
 | killed | a test failed with the mutant on | detected |
-| timeout | the test run took longer than (startup + the time its tests took without mutants) × 1.5 + 5 s (often an endless loop) | detected |
+| timeout | the test run took longer than (startup + the time its tests took without mutants) × 1.5 + 5 s (often an endless loop), or a test reached the mutated code over a million times and at least 100 times as often as without mutants | detected |
 | survived | every test that reaches it passed: a gap | not detected |
 | no tests | no test reaches this code | not detected |
 | did not compile | the compiler rejects it (C#, and TypeScript by its types): not tested | left out |

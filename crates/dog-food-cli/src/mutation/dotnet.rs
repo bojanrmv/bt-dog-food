@@ -469,16 +469,19 @@ impl Dotnet {
                 if planned {
                     // The worker said which mutants took effect with each
                     // result it reported, or its tests noted them in a file.
-                    results.activated.extend(activated_in(
-                        &folder.join(format!("plan-{index}.txt.activated")),
-                    ));
+                    let noted = noted_in(folder, index);
+                    results.activated.extend(noted.activated);
+                    results.endless.extend(noted.endless);
                 }
                 (TestRun::TimedOut, results)
             }
             Reply::Crashed(report) => {
                 let _ = std::fs::copy(&worker.log, folder.join(exec::log_name(index)));
                 worker.stop();
-                (TestRun::Crashed, self.results(project, report, false))
+                let mut results = self.results(project, report, false);
+                // A mutant stopped in a thread of its own takes the process with it.
+                results.endless.extend(noted_in(folder, index).endless);
+                (TestRun::Crashed, results)
             }
         }
     }
@@ -554,6 +557,7 @@ impl Dotnet {
         let mut results = Results {
             polluted: report.polluted,
             activated: report.activated,
+            endless: report.endless,
             activation_known: planned,
             ..Results::default()
         };
@@ -1015,6 +1019,7 @@ impl Engine for Dotnet {
             &exec::files_of(&reached, "reach-"),
             &exec::lines_of(&reached, "pending-"),
         );
+        reach.hits = exec::Hits::read(&reached);
         (reach.probed, reach.changed) = checked(&exec::lines_of(&reached, "checked-"));
         write_times(&folder.join(TIMES), &reach);
         Ok(Some(reach))
@@ -1031,7 +1036,13 @@ impl Engine for Dotnet {
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
         let runs = self.runs_for(Some(&tests), reach);
         let grouped = by_project(&pack.plan, reach);
-        let (status, results) = self.run(&runs, Ask::Plan(&grouped), limit, &folder, false)?;
+        let (status, results) = self.run(
+            &runs,
+            Ask::Plan(&grouped, &reach.hits),
+            limit,
+            &folder,
+            false,
+        )?;
         let results = results.into_test_results();
         // Nothing says which test was running: nothing to go on.
         if status == TestRun::TimedOut && results.running.is_empty() {
@@ -1071,7 +1082,13 @@ impl Engine for Dotnet {
             .map(|t| (t.clone(), mutant))
             .collect();
         let grouped = by_project(&entries, reach);
-        let (status, results) = self.run(&runs, Ask::Plan(&grouped), limit, &folder, false)?;
+        let (status, results) = self.run(
+            &runs,
+            Ask::Plan(&grouped, &reach.hits),
+            limit,
+            &folder,
+            false,
+        )?;
         Ok((status, results.into_test_results()))
     }
 
@@ -1325,8 +1342,9 @@ type ProjectRun = ((TestRun, Results), String, Duration);
 enum Ask<'a> {
     /// No mutant; record which mutants each test reaches in the folder.
     Reach(&'a Path),
-    /// Each planned test with its mutant, by test project.
-    Plan(&'a HashMap<String, Vec<(String, usize)>>),
+    /// Each planned test with its mutant, by test project, and how often
+    /// tests reach mutants.
+    Plan(&'a HashMap<String, Vec<(String, usize)>>, &'a exec::Hits),
     /// One mutant on from the start, in a new process: a mutant reached
     /// outside any test, or one a warm process cannot be trusted on. The
     /// tests to run, by test project, in order; a worker stops at the first
@@ -1570,11 +1588,12 @@ fn request_for(
     index: usize,
     check: bool,
 ) -> Result<String, String> {
-    if let Ask::Plan(by_project) = ask {
+    if let Ask::Plan(by_project, hits) = ask {
         let plan = folder.join(format!("plan-{index}.txt"));
         write_plan(
             &plan,
             by_project.get(assembly).map_or(&[][..], Vec::as_slice),
+            hits,
         )?;
         let nocheck = if check { "" } else { "\tnocheck" };
         return Ok(format!("plan\t{}{nocheck}", plan.display()));
@@ -1621,17 +1640,10 @@ fn xunit_one_at_a_time(dll: &Path) {
     let _ = std::fs::write(&file, settings.to_string());
 }
 
-/// The "test<TAB>mutant" lines the switches wrote next to a plan for the
-/// planned mutants that took effect.
-fn activated_in(file: &Path) -> BTreeSet<(String, usize)> {
-    std::fs::read_to_string(file)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let (test, id) = line.rsplit_once('\t')?;
-            Some((test.to_string(), id.trim().parse().ok()?))
-        })
-        .collect()
+/// What the switches wrote next to plan `index` of the run `folder`.
+fn noted_in(folder: &Path, index: usize) -> exec::Noted {
+    let file = folder.join(format!("plan-{index}.txt.activated"));
+    exec::Noted::read(&std::fs::read_to_string(file).unwrap_or_default())
 }
 
 /// The tests a fresh run of `mutant` runs, by test project, in order: the
@@ -1861,6 +1873,8 @@ struct Results {
     polluted: BTreeSet<String>,
     /// The (test, mutant) pairs whose planned mutant took effect.
     activated: BTreeSet<(String, usize)>,
+    /// Those stopped in an endless loop.
+    endless: BTreeSet<(String, usize)>,
     /// Tests that had started and not reported when the run timed out.
     running: BTreeSet<String>,
     /// Whether the run reported activation at all (a plan run does).
@@ -1876,6 +1890,7 @@ impl Results {
             outcome: self.outcome,
             polluted: self.polluted,
             activated: self.activation_known.then_some(self.activated),
+            endless: self.endless,
             running: self.running,
             free: self.free,
             ..TestResults::default()
@@ -1891,6 +1906,7 @@ impl Results {
         self.again.extend(other.again);
         self.polluted.extend(other.polluted);
         self.activated.extend(other.activated);
+        self.endless.extend(other.endless);
         self.running.extend(other.running);
         self.activation_known |= other.activation_known;
         self.free = self.free.max(other.free);
