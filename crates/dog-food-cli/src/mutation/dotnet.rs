@@ -351,7 +351,16 @@ impl Dotnet {
         );
         if workers < 2 || batches.len() < 2 {
             let _slot = self.slots.hold();
-            let request = format!("tests\t{}\t{}", filter_file.display(), reached.display());
+            // By name where a filter's tests are known: only then does xUnit
+            // tell what their fixtures take.
+            let (kind, file) = if filter.is_some() && !listed.is_empty() {
+                let names = folder.join(format!("names-{index}.txt"));
+                write_file(&names, &listed.join("\n"))?;
+                ("names", names)
+            } else {
+                ("tests", filter_file)
+            };
+            let request = format!("{kind}\t{}\t{}", file.display(), reached.display());
             let reply = first.request(&request, limit);
             return Ok(self.finish(project, target, first, reply, false, ask, folder, index));
         }

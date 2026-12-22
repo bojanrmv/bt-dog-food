@@ -29,6 +29,7 @@ Fixed:
 - Cognitive complexity in C# and TypeScript: a `?:` inside the last part of another, and a loop right after `else`, count as nested, so some scores go up.
 - `dgf mutate` on C#: a mutant in a method that fills a static value on first use (`built ??= Build()`) gets the same verdict in every run. It ran only with the test that happened to ask for the value first; now it runs with every test.
 - `dgf mutate` on Microsoft.Testing.Platform projects (xUnit v3, the MSTest runner, TUnit): test filters have the whole syntax of `dotnet test --filter`. `!=`, `!~`, `&` and categories ran the wrong tests or none.
+- `dgf mutate` on C# with xUnit v2: where class or collection fixtures take seconds, killed mutants are no longer reported as timeouts. The time limit now counts the fixtures, and each such mutant waited for it twice.
 - `dgf hook install` and the VS Code extension work on Windows with a `dgf` from `dotnet tool install -g dgf`, and the hook with one from a tool manifest. The hook blocked every commit, and the extension did not start. Run `dgf hook install` again in repositories that have the hook.
 - `dgf changes --staged`, so the hook too, works before a repository's first commit.
 - HTML reports: totals fit on a phone, empty cards stay hidden, and no function name can leave a page blank. The highest score has the colour of the function's own status, the changes chart shows the biggest changes in the colours of its legend, and long mutation and changes tables show 100 rows at a time. Mutants can be searched.

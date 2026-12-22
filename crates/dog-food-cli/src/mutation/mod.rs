@@ -151,7 +151,9 @@ impl Timeouts {
         } else {
             chosen.iter().filter_map(|t| reach.times.get(*t)).sum()
         };
-        (startup + time).mul_f64(self.factor) + self.extra
+        // Built for the run, and again for the kill check.
+        let fixtures = reach.fixtures_of(&chosen) * 2;
+        (startup + time + fixtures).mul_f64(self.factor) + self.extra
     }
 
     /// Whether a run stopped at its `limit` had what it normally needs, with
@@ -350,6 +352,20 @@ pub struct Reach {
 }
 
 impl Reach {
+    /// What the fixtures of `tests` take, where the test framework tells. The
+    /// tests of a collection share theirs, and have the same time for it.
+    fn fixtures_of(&self, tests: &[&String]) -> Duration {
+        if self.whole_homes {
+            return Duration::ZERO;
+        }
+        let fixtures = tests.iter().filter_map(|test| {
+            let again = self.again.get(*test)?;
+            Some((self.home.get(*test), *again))
+        });
+        let each: BTreeSet<(Option<&String>, Duration)> = fixtures.collect();
+        each.into_iter().map(|(_, again)| again).sum()
+    }
+
     /// What every test of `homes` took together without mutants, where each
     /// test is listed under two names (`whole_homes`).
     fn time_of_homes(&self, homes: &BTreeSet<&String>) -> Duration {
@@ -3539,6 +3555,22 @@ mod tests {
         );
         // Every test: (2000 + 4000 + 1400) × 1.5 + 5000
         assert_eq!(timeouts.limit(&reach, None), Duration::from_millis(16100));
+    }
+
+    #[test]
+    fn a_run_may_take_the_time_of_its_fixtures_twice() {
+        let s = Duration::from_secs;
+        let mut reach = timed_reach(&[(1, &["A", "B", "C"])]);
+        reach.times.clear();
+        for (test, time) in [("A", 3), ("B", 3), ("C", 1)] {
+            reach.home.insert(test.into(), "Tests".into());
+            reach.again.insert(test.into(), s(time));
+        }
+        let limit = |tests: &[&str]| Timeouts::default().limit(&reach, Some(&set(tests)));
+        assert_eq!(limit(&["A"]), s(3 * 2).mul_f64(1.5) + s(5));
+        // One collection, so one fixture.
+        assert_eq!(limit(&["A", "B"]), limit(&["A"]));
+        assert_eq!(limit(&["A", "C"]), s(4 * 2).mul_f64(1.5) + s(5));
     }
 
     #[test]
