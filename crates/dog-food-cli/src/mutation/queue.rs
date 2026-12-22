@@ -74,6 +74,9 @@ struct Alone {
 struct Running {
     mutants: Vec<usize>,
     tests: BTreeMap<usize, BTreeSet<String>>,
+    /// Whether mutants take turns in the same fixtures: one may leave behind
+    /// what hides the next, so a pass does not count.
+    turns: bool,
     seen: TestResults,
     /// Whether what it still has to say counts.
     wanted: Arc<AtomicBool>,
@@ -99,6 +102,11 @@ struct Queue<'a> {
     cut: HashMap<usize, u32>,
     /// Tests that carry one mutant per run.
     single: BTreeSet<String>,
+    /// Whether the first test of several mutants can try them all in one
+    /// lifetime of its fixtures.
+    shares: bool,
+    /// The mutants that passed their first test there.
+    shared: BTreeSet<usize>,
     left: Packed,
 }
 
@@ -122,6 +130,7 @@ pub fn run(
     let runner = Runner::new(engine, reach, options)?;
     let (outside, ready): (Vec<usize>, Vec<usize>) =
         reached.iter().partition(|id| reach.outside.contains(id));
+    let alone = engine.shares_fixtures(reach);
     let mut queue = Queue {
         engine,
         reach,
@@ -133,7 +142,9 @@ pub fn run(
         alone: !engine.confirms_together() && places == options.jobs.max(1),
         endless: BTreeSet::new(),
         cut: HashMap::new(),
-        single: BTreeSet::new(),
+        shares: alone.is_some(),
+        shared: BTreeSet::new(),
+        single: alone.unwrap_or_default(),
         left: Packed {
             solo: outside.into_iter().collect(),
             ..Packed::default()
@@ -227,6 +238,7 @@ impl Queue<'_> {
         let running = Running {
             mutants: pack.mutants.clone(),
             tests: planned(&pack),
+            turns: self.shares && pack.used.values().any(|mutants| *mutants > 1),
             seen: TestResults::default(),
             wanted: Arc::new(AtomicBool::new(true)),
         };
@@ -251,18 +263,49 @@ impl Queue<'_> {
     /// untried test left passed them all: a survivor.
     fn fill(&mut self) {
         let ready = std::mem::take(&mut self.ready);
-        let next = next_tests(&ready, self.reach, &self.left.tried, 1);
-        let (more, done): (Vec<usize>, Vec<usize>) =
-            ready.into_iter().partition(|id| next.contains_key(id));
+        let (first, later) = self.first_timers(ready);
+        let mut done = self.pack_next(&first, 1, self.shares);
+        // Two tests for those whose pass did not count: that test again, and another one.
+        done.extend(self.pack_next(&later, if self.shares { 2 } else { 1 }, false));
         let confirm = settle_survivors(self.engine, done, self.result);
         self.left.solo.extend(&confirm);
         self.left.survivors.extend(confirm);
-        let repeating = self.engine.repeats_tests().then_some(&self.single);
+    }
+
+    /// The mutants that may share fixtures: a pass there does not count, so it is only worth it for their first test, which kills most.
+    fn first_timers(&self, ready: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
+        let first = |id: &usize| !self.left.tried.contains_key(id) && !self.shared.contains(id);
+        match self.shares {
+            true => ready.into_iter().partition(first),
+            false => (Vec::new(), ready),
+        }
+    }
+
+    /// Packs `mutants` with their next tests, at least `count` for each;
+    /// returns those that have none.
+    fn pack_next(&mut self, mutants: &[usize], count: usize, share: bool) -> Vec<usize> {
+        let alone = share.then_some(&self.single);
+        let next = next_tests(mutants, self.reach, &self.left.tried, count, alone);
+        let (more, done): (Vec<usize>, Vec<usize>) =
+            mutants.iter().partition(|id| next.contains_key(id));
+        let repeats = share || self.engine.repeats_tests();
+        let repeating = repeats.then_some(&self.single);
         let packs = pack(&more, &next, self.reach, PACK_TESTS, repeating);
         if !more.is_empty() {
-            debug!("packs", "{} mutants in {} packs", more.len(), packs.len());
+            let turns = if share {
+                ", taking turns in slow fixtures"
+            } else {
+                ""
+            };
+            debug!(
+                "packs",
+                "{} mutants in {} packs{turns}",
+                more.len(),
+                packs.len()
+            );
         }
         self.packs.extend(packs);
+        done
     }
 
     /// Takes in what a slow pack reported so far. Mutants that need not wait
@@ -291,8 +334,8 @@ impl Queue<'_> {
         let gone = found.passed.len() + found.cut_short.len();
         if gone > 0 {
             debug!("packs", "p{place}: slow, {gone} mutants go on without it");
-            let mut tests = running.tests.clone();
-            self.go_on(found, &mut tests);
+            let (mut tests, turns) = (running.tests.clone(), running.turns);
+            self.go_on(found, &mut tests, turns);
         }
     }
 
@@ -310,7 +353,7 @@ impl Queue<'_> {
                 let tests = pack.tests.values().map(BTreeSet::len).sum();
                 let summary = found.summary(tests, pack.mutants.len(), timed_out);
                 debug!("packs", "p{place}: {summary}");
-                self.go_on(found, &mut pack.tests);
+                self.go_on(found, &mut pack.tests, pack.turns);
             }
             Ok(Ran::Skipped) => debug!("packs", "p{place}: skipped, no time left"),
             Err(err) => {
@@ -338,8 +381,18 @@ impl Queue<'_> {
     }
 
     /// Sends each mutant a pack did not kill where it goes next.
-    fn go_on(&mut self, found: Resolved, tests: &mut BTreeMap<usize, BTreeSet<String>>) {
+    fn go_on(
+        &mut self,
+        found: Resolved,
+        tests: &mut BTreeMap<usize, BTreeSet<String>>,
+        turns: bool,
+    ) {
         for id in found.passed {
+            if turns {
+                self.shared.insert(id);
+                self.ready.push(id);
+                continue;
+            }
             let passed = tests.remove(&id).unwrap_or_default();
             self.left.tried.entry(id).or_default().extend(passed);
             self.ready.push(id);
@@ -416,6 +469,7 @@ mod tests {
         let running = Running {
             mutants: vec![1, 2, 3, 4],
             tests: reach.by_mutant.clone().into_iter().collect(),
+            turns: false,
             seen: TestResults::default(),
             wanted: Arc::new(AtomicBool::new(true)),
         };
@@ -430,6 +484,8 @@ mod tests {
             alone: true,
             endless: BTreeSet::new(),
             cut: HashMap::new(),
+            shares: false,
+            shared: BTreeSet::new(),
             single: BTreeSet::new(),
             left: Packed::default(),
         })

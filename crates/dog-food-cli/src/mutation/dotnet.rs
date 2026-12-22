@@ -13,6 +13,7 @@ use rayon::prelude::*;
 
 use dog_food_core::mutate::{members_with_changing_statics, static_fills};
 
+use super::attempts::Attempts;
 use super::exec::{self, fresh_folder, write_plan, Located};
 use super::projects::TestProject;
 use super::sandbox::FileMutants;
@@ -606,6 +607,7 @@ impl Dotnet {
             activated: report.activated,
             endless: report.endless,
             activation_known: planned,
+            attempts: report.attempts,
             ..Results::default()
         };
         for row in report.rows {
@@ -619,6 +621,9 @@ impl Dotnet {
                 results.files.insert(row.test.clone(), file);
             }
             results.times.insert(row.test.clone(), row.time);
+            if let Some(own) = row.own {
+                results.own.insert(row.test.clone(), own);
+            }
             if let Some(setup) = row.setup {
                 results.again.insert(row.test.clone(), REQUEST + setup);
             }
@@ -1071,6 +1076,9 @@ impl Engine for Dotnet {
         reach.hits = exec::Hits::read(&reached);
         (reach.probed, reach.changed) = checked(&exec::lines_of(&reached, "checked-"));
         write_times(&folder.join(TIMES), &reach);
+        // The next first run is shared out by all a class takes; a mutant's
+        // tests are chosen by what each takes alone.
+        reach.times.extend(results.own);
         Ok(Some(reach))
     }
 
@@ -1201,6 +1209,11 @@ impl Engine for Dotnet {
                 None => p.path.display().to_string(),
             })
             .collect()
+    }
+
+    /// xUnit v2 tells what fixtures take, and its tests can repeat in them.
+    fn shares_fixtures(&self, reach: &Reach) -> Option<BTreeSet<String>> {
+        reach.without_slow_fixtures()
     }
 
     fn keeps_state(&self, mutant: usize) -> bool {
@@ -1972,6 +1985,8 @@ struct Results {
     files: HashMap<String, String>,
     /// Test → how long it ran (all rows of a theory together).
     times: HashMap<String, Duration>,
+    /// Test → how long it ran without the fixtures built for it, when known.
+    own: HashMap<String, Duration>,
     /// Test → what one more run with it costs besides it, when known.
     again: HashMap<String, Duration>,
     /// Test project (assembly) → how long its run took.
@@ -1984,6 +1999,8 @@ struct Results {
     endless: BTreeSet<(String, usize)>,
     /// Tests that had started and not reported when the run timed out.
     running: BTreeSet<String>,
+    /// What came of each mutant, when several took turns on a test.
+    attempts: String,
     /// Whether the run reported activation at all (a plan run does).
     activation_known: bool,
     /// How free the machine was when it timed out (see [`TestResults::free`]).
@@ -1999,6 +2016,7 @@ impl Results {
             activated: self.activation_known.then_some(self.activated),
             endless: self.endless,
             running: self.running,
+            attempts: (!self.attempts.is_empty()).then(|| Attempts::read(&self.attempts)),
             free: self.free,
             ..TestResults::default()
         }
@@ -2010,11 +2028,13 @@ impl Results {
         self.home.extend(other.home);
         self.files.extend(other.files);
         self.times.extend(other.times);
+        self.own.extend(other.own);
         self.again.extend(other.again);
         self.polluted.extend(other.polluted);
         self.activated.extend(other.activated);
         self.endless.extend(other.endless);
         self.running.extend(other.running);
+        self.attempts.push_str(&other.attempts);
         self.activation_known |= other.activation_known;
         self.free = self.free.max(other.free);
         self.walls.extend(other.walls);

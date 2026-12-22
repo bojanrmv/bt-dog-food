@@ -1,7 +1,8 @@
 //! Many mutants on one test in one run: a runner that can repeat a test turns
 //! another mutant on each time, so the test file and all it imports load once
 //! (`assets/dgf-vitest-runner.mjs`). This says how much a run may hold, and
-//! reads what came of it.
+//! reads what came of it. dog-food's worker for C# does it for the first test of
+//! mutants whose test has fixtures that take long to build.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -54,6 +55,9 @@ pub struct Attempts {
     /// Tests that failed with no mutant on after an earlier attempt: they
     /// leave state behind, and stopped repeating.
     pub leaking: BTreeSet<String>,
+    /// The ones that failed in a process where the test fails without a
+    /// mutant too: only a new process can judge them.
+    pub unsure: BTreeSet<(String, usize)>,
 }
 
 impl Attempts {
@@ -67,6 +71,9 @@ impl Attempts {
             if what == "leak" {
                 attempts.leaking.insert(rest.to_string());
             } else if let Some(pair) = pair(rest) {
+                if what == "unsure" {
+                    attempts.unsure.insert(pair.clone());
+                }
                 attempts.add(what, pair);
             }
         }
@@ -74,6 +81,14 @@ impl Attempts {
         let leaking = &attempts.leaking;
         attempts.trying.retain(|(test, _)| !leaking.contains(test));
         attempts
+    }
+
+    /// Takes in what the same run said later.
+    pub fn extend(&mut self, later: Attempts) {
+        self.ended.extend(later.ended);
+        self.leaking.extend(later.leaking);
+        self.unsure.extend(later.unsure);
+        self.trying = later.trying;
     }
 
     fn add(&mut self, what: &str, pair: (String, usize)) {
@@ -111,6 +126,14 @@ mod tests {
         assert_eq!(of("leaks", 2), None, "the leak's failure, not the mutant's");
         assert_eq!(attempts.leaking, ["leaks".to_string()].into());
         assert_eq!(attempts.trying, [("hangs".to_string(), 3)].into());
+    }
+
+    #[test]
+    fn a_failure_only_a_new_process_can_judge_is_kept_apart() {
+        let attempts = Attempts::read("try\ta\t1\nleak\ta\nunsure\ta\t1\n");
+        let pair = ("a".to_string(), 1);
+        assert_eq!(attempts.ended.get(&pair), Some(&false));
+        assert!(attempts.unsure.contains(&pair) && attempts.trying.is_empty());
     }
 
     #[test]
