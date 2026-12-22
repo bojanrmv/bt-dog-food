@@ -35,7 +35,7 @@ struct Sample {
     about: &'static str,
 }
 
-const SAMPLES: [Sample; 11] = [
+const SAMPLES: [Sample; 12] = [
     Sample {
         name: "hot",
         repository: "dotnet",
@@ -98,6 +98,13 @@ const SAMPLES: [Sample; 11] = [
         file: "src/order.ts",
         edited: None,
         about: "TypeScript, mutants that all survive",
+    },
+    Sample {
+        name: "modules-vitest",
+        repository: "vitest",
+        file: "src/limits.ts",
+        edited: None,
+        about: "TypeScript, values worked out while the module loads",
     },
     Sample {
         name: "edited",

@@ -1,10 +1,13 @@
-//! Survivors confirmed side by side: one run loads their test files once per
-//! mutant, each load in a process of its own with that mutant on from the
-//! start, as in a run alone. What it saves is a run per survivor, one after
-//! the other, while the runner's other processes wait.
+//! Runs alone, many in one run: it loads test files once per mutant, each load
+//! in a process of its own with that mutant on from the start. What it saves
+//! is a run per mutant, one after the other, while the runner's other
+//! processes wait.
 //!
-//! It only ever confirms: a mutant whose tests did not all pass here, for
-//! whatever reason, still gets its run alone, and that one decides.
+//! Two kinds of mutants need it. Survivors of the packs are confirmed; one
+//! whose tests did not all pass here, for whatever reason, still gets its run
+//! alone, and that one decides. Mutants reached while modules load can be tried
+//! no other way: these survive here as well, and are killed when the same test
+//! fails in two loads and its file passes with no mutant.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -48,6 +51,24 @@ impl Loads {
         loads
     }
 
+    /// The tests that failed with mutant `id` on, but for the `failing` ones.
+    fn failed_with(&self, id: usize, failing: &BTreeSet<String>) -> BTreeSet<String> {
+        let own = self.failed.iter().filter(|(mutant, _)| *mutant == id);
+        let tests = own.map(|(_, test)| test.clone());
+        tests.filter(|test| !failing.contains(test)).collect()
+    }
+
+    fn passed_with(&self, id: usize) -> BTreeSet<String> {
+        let own = self.passed.iter().filter(|(mutant, _)| *mutant == id);
+        own.map(|(_, test)| test.clone()).collect()
+    }
+
+    /// Whether every load of `files` with mutant `id` on came to its end.
+    fn all_ended(&self, id: usize, files: &[String]) -> bool {
+        let ended = |file: &String| self.ended.contains(&(id, file.clone()));
+        !files.is_empty() && files.iter().all(ended)
+    }
+
     /// Whether mutant `id` survived `tests`: every load of its `files` ended,
     /// each of the tests passed, and no other test of the files failed, but
     /// for those that fail without a mutant.
@@ -59,36 +80,53 @@ impl Loads {
         failing: &BTreeSet<String>,
     ) -> bool {
         let of = |name: &String| (id, name.clone());
-        let failed = |(mutant, test): &(usize, String)| *mutant == id && !failing.contains(test);
         !tests.is_empty()
-            && files.iter().all(|file| self.ended.contains(&of(file)))
+            && self.all_ended(id, files)
             && tests.iter().all(|test| self.passed.contains(&of(test)))
-            && !self.failed.iter().any(failed)
+            && self.failed_with(id, failing).is_empty()
     }
 }
 
-/// How long the tests of mutant `id` may take, the extra time apart.
-fn time_of(id: usize, reach: &Reach, timeouts: &Timeouts) -> Duration {
-    let limit = timeouts.limit(reach, reach.by_mutant.get(&id));
-    limit.saturating_sub(timeouts.extra)
+/// A mutant to run alone with others, and the test files it needs.
+struct Alone {
+    id: usize,
+    files: Vec<String>,
+    /// How long their tests may take, the extra time apart.
+    time: Duration,
 }
 
-/// `survivors` in groups that each make one run in `jobs` processes.
-fn groups(survivors: &[usize], reach: &Reach, options: &Options) -> Vec<Vec<usize>> {
+impl Alone {
+    fn of(id: usize, engine: &dyn Engine, reach: &Reach, timeouts: &Timeouts) -> Alone {
+        let files = engine.files_noticing(id, reach);
+        let holds = |home: &String| files.contains(&home.replace('\\', "/"));
+        let tests = reach.home.iter().filter(|(_, home)| holds(home));
+        let tests = tests.map(|(test, _)| test.clone()).collect();
+        let time = timeouts.limit(reach, Some(&tests));
+        Alone {
+            id,
+            time: time.saturating_sub(timeouts.extra),
+            files,
+        }
+    }
+}
+
+/// `mutants` in groups that each make one run in `jobs` processes.
+fn groups(mutants: Vec<Alone>, options: &Options) -> Vec<Vec<Alone>> {
     let most = MOST_TIME.mul_f64(options.timeouts.factor) * options.jobs.max(1) as u32;
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut groups: Vec<Vec<Alone>> = Vec::new();
     let mut time = Duration::ZERO;
-    for id in survivors {
-        let own = time_of(*id, reach, &options.timeouts);
-        time += own;
+    for one in mutants {
+        time += one.time;
         match groups.last_mut() {
-            Some(group) if time <= most && group.len() < MOST => group.push(*id),
+            Some(group) if time <= most && group.len() < MOST => group.push(one),
             _ => {
-                time = own;
-                groups.push(vec![*id]);
+                time = one.time;
+                groups.push(vec![one]);
             }
         }
     }
+    // One alone gains nothing here.
+    groups.retain(|group| group.len() > 1);
     groups
 }
 
@@ -107,11 +145,15 @@ pub fn confirm(
         return Ok(confirmed);
     }
     let runner = Runner::new(engine, reach, options)?;
-    let mut groups = groups(survivors, reach, options);
-    // One alone gains nothing here.
-    groups.retain(|group| group.len() > 1);
+    let alone = |id: &usize| Alone::of(*id, engine, reach, &options.timeouts);
+    let groups = groups(survivors.iter().map(alone).collect(), options);
     for (n, group) in groups.iter().enumerate() {
-        let found = run(&runner, group, &format!("c{n}"));
+        let loads = run(&runner, group, &[], &format!("c{n}"));
+        let survived = |one: &&Alone| {
+            let tests = &reach.by_mutant[&one.id];
+            loads.survived(one.id, tests, &one.files, &reach.failing)
+        };
+        let found: Vec<usize> = group.iter().filter(survived).map(|one| one.id).collect();
         debug!(
             "together",
             "c{n}: {} of {} survivors confirmed",
@@ -133,33 +175,130 @@ pub fn confirm(
     Ok(confirmed)
 }
 
-/// The mutants of `group` that survived; none when the run did not work.
-fn run(runner: &Runner, group: &[usize], tag: &str) -> Vec<usize> {
-    let time = group
+/// The mutant of a load with none: no switch has it.
+const NO_MUTANT: usize = 1 << 31;
+
+/// Runs the mutants of `solo` that are reached while modules load, many in one
+/// run, and records what came of them; returns the ones that are decided. Each
+/// test file loads its modules itself here, so the files that loaded a mutant
+/// without mutants are all that can notice it.
+pub fn modules(
+    engine: &dyn Engine,
+    solo: &[usize],
+    reach: &Reach,
+    options: &Options,
+    result: &mut RunResult,
+    killers: &mut HashMap<usize, Vec<String>>,
+) -> Result<BTreeSet<usize>, String> {
+    if options.no_mix || !engine.confirms_together() {
+        return Ok(BTreeSet::new());
+    }
+    let runner = Runner::new(engine, reach, options)?;
+    let known: Vec<Alone> = solo
         .iter()
-        .map(|id| time_of(*id, runner.reach, &runner.timeouts));
-    let limit = time.sum::<Duration>() + runner.timeouts.extra;
+        .filter(|id| reach.outside.contains(id))
+        .map(|id| Alone::of(*id, engine, reach, &options.timeouts))
+        .filter(|one| !one.files.is_empty())
+        .collect();
+    let (survived, failed) = survivors_of_loading(&runner, groups(known, options));
+    let failed_by: Tests = failed
+        .iter()
+        .map(|(one, tests)| (one.id, tests.clone()))
+        .collect();
+    let failed = failed.into_iter().map(|(one, _)| one).collect();
+    let killed = killed_again(&runner, &groups(failed, options), &failed_by);
+    debug!(
+        "together",
+        "mutants reached while modules load: {} survived and {} killed in runs of many",
+        survived.len(),
+        killed.len()
+    );
+    let decided = survived.keys().chain(killed.keys()).copied().collect();
+    for (id, passed) in survived {
+        result.outcomes.insert(id, Outcome::Survived);
+        result.passed.insert(id, passed);
+    }
+    for (id, tests) in killed {
+        result.outcomes.insert(id, Outcome::Killed);
+        killers.insert(id, tests);
+    }
+    let (started, _) = runner.finish();
+    result.test_runs += started;
+    Ok(decided)
+}
+
+/// Mutant to tests.
+type Tests = HashMap<usize, BTreeSet<String>>;
+
+/// The mutants whose loads all ended, with the tests that passed, and those
+/// with a test that failed.
+fn survivors_of_loading(
+    runner: &Runner,
+    groups: Vec<Vec<Alone>>,
+) -> (Tests, Vec<(Alone, BTreeSet<String>)>) {
+    let (mut survived, mut failed) = (HashMap::new(), Vec::new());
+    for (n, group) in groups.into_iter().enumerate() {
+        let loads = run(runner, &group, &[], &format!("m{n}"));
+        for one in group {
+            let by = loads.failed_with(one.id, &runner.reach.failing);
+            let passed = loads.passed_with(one.id);
+            if !by.is_empty() {
+                failed.push((one, by));
+            } else if loads.all_ended(one.id, &one.files) && !passed.is_empty() {
+                survived.insert(one.id, passed);
+            }
+        }
+    }
+    (survived, failed)
+}
+
+/// The mutants a test of `failed_by` fails with in a second load as well,
+/// while its files pass with no mutant, and those tests.
+fn killed_again(
+    runner: &Runner,
+    groups: &[Vec<Alone>],
+    failed_by: &Tests,
+) -> HashMap<usize, Vec<String>> {
+    let mut killed = HashMap::new();
+    for (n, group) in groups.iter().enumerate() {
+        let files: BTreeSet<&String> = group.iter().flat_map(|one| &one.files).collect();
+        let clean: Vec<(String, usize)> =
+            files.into_iter().map(|f| (f.clone(), NO_MUTANT)).collect();
+        let loads = run(runner, group, &clean, &format!("k{n}"));
+        for one in group {
+            let again = loads.failed_with(one.id, &runner.reach.failing);
+            let by: Vec<String> = again.intersection(&failed_by[&one.id]).cloned().collect();
+            if !by.is_empty() && loads.all_ended(NO_MUTANT, &one.files) {
+                killed.insert(one.id, by);
+            }
+        }
+    }
+    killed
+}
+
+/// What came of the loads of `group`, and of `others`; nothing when the run
+/// did not work.
+fn run(runner: &Runner, group: &[Alone], others: &[(String, usize)], tag: &str) -> Loads {
+    let own = group
+        .iter()
+        .flat_map(|one| one.files.iter().map(|file| (file.clone(), one.id)));
+    let loads: Vec<(String, usize)> = own.chain(others.iter().cloned()).collect();
+    // The others take no longer than the mutants whose files they are.
+    let time: Duration = group.iter().map(|one| one.time).sum();
+    let limit = time * if others.is_empty() { 1 } else { 2 } + runner.timeouts.extra;
     let ran = runner.within_budget(
         limit,
-        |limit| runner.engine.confirm(group, runner.reach, limit, tag),
+        |limit| runner.engine.load_alone(&loads, limit, tag),
         |_| false,
     );
     match ran {
-        Ok(Ran::Done(survived)) => survived,
-        Ok(Ran::Skipped) => Vec::new(),
+        Ok(Ran::Done(loads)) => loads,
+        Ok(Ran::Skipped) => Loads::default(),
         Err(err) => {
             debug!("together", "{tag}: could not run: {err}");
-            Vec::new()
+            Loads::default()
         }
     }
-}
-
-/// The loads a run needs: each mutant with each of its test files.
-pub fn plan(mutants: &[usize], files: &HashMap<usize, Vec<String>>) -> Vec<(String, usize)> {
-    mutants
-        .iter()
-        .flat_map(|id| files[id].iter().map(|file| (file.clone(), *id)))
-        .collect()
 }
 
 #[cfg(test)]
@@ -195,13 +334,15 @@ mod tests {
     }
 
     #[test]
-    fn a_load_is_planned_for_each_file_of_each_mutant() {
-        let files = HashMap::from([
-            (1, vec!["x".to_string(), "y".to_string()]),
-            (2, vec!["x".to_string()]),
-        ]);
-        let plan = plan(&[1, 2], &files);
-        let expected = [("x", 1), ("y", 1), ("x", 2)];
-        assert_eq!(plan, expected.map(|(file, id)| (file.to_string(), id)));
+    fn a_mutant_of_a_module_needs_its_loads_ended_or_a_test_that_failed() {
+        let text = "pass\t1\ta\nend\t1\tx.ts\n\
+                    pass\t2\ta\nfail\t2\tb\nfail\t2\told\n";
+        let loads = Loads::read(text);
+        let files = ["x.ts".to_string()];
+        assert!(loads.all_ended(1, &files) && !loads.all_ended(2, &files));
+        assert!(!loads.all_ended(1, &[]), "no file known");
+        assert_eq!(loads.failed_with(2, &set(&["old"])), set(&["b"]));
+        assert_eq!(loads.passed_with(1), set(&["a"]));
+        assert!(loads.failed_with(1, &set(&[])).is_empty());
     }
 }

@@ -131,4 +131,34 @@ fn mutation_runs_on_a_vitest_package() {
     assert!(survived >= 7, "{weak}");
     assert!(!outcomes.contains(&"killed"), "the test checks nothing");
     assert!(runs(&weak) < survived as u64, "{weak}");
+
+    // Values worked out while the module loads go in runs of many as well,
+    // with the verdicts of a run each: one that throws while it loads and one
+    // that names a test included.
+    let code = "export const sizes = [2 * 3, 10 - 4];\n\
+        export const title = \"small\" ;\n\
+        const free = 9 - 2;\n\
+        if (free > 8) throw new Error(\"too many\");\n\
+        export const left = free + 1;\n";
+    let text = "import { expect, it } from \"vitest\";\n\
+        import { left, sizes, title } from \"../src/weak\";\n\
+        it(`is ${title}`, () => expect(sizes[0]).toBe(6));\n\
+        it(\"leaves some\", () => expect(left).toBeGreaterThan(0));\n";
+    std::fs::write(&source, code).unwrap();
+    std::fs::write(&test, text).unwrap();
+    let args = ["src/weak.ts", "--min-complexity", "1", "--no-cache"];
+    let (_, many) = run(root, &args);
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    std::fs::remove_file(&source).unwrap();
+    std::fs::remove_file(&test).unwrap();
+    let verdicts = |report: &serde_json::Value| -> Vec<String> {
+        let functions = report["functions"].as_array().unwrap().iter();
+        functions
+            .flat_map(|f| f["mutants"].as_array().unwrap())
+            .map(|m| format!("{} {}", m["mutant"], m["outcome"]))
+            .collect()
+    };
+    assert_eq!(verdicts(&many), verdicts(&one));
+    assert!(verdicts(&many).len() > 8, "{many}");
+    assert!(runs(&many) < runs(&one), "{many}");
 }
