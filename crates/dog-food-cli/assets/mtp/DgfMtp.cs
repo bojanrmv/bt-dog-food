@@ -155,8 +155,7 @@ namespace DogFood.Mtp
             var reached = parts.ElementAtOrDefault(2);
             if (parts[0] == "tests")
             {
-                var matches = Filter.Parse(File.ReadAllText(parts[1]).Trim());
-                await Tests(byName.Keys.Where(matches).ToList(), reached, results);
+                await Tests(Matching(parts[1]), reached, results);
             }
             else if (parts[0] == "names")
             {
@@ -164,8 +163,22 @@ namespace DogFood.Mtp
             }
             else if (parts[0] == "list")
             {
-                var matches = Filter.Parse(File.ReadAllText(parts[1]).Trim());
-                results.Add(byName.Keys.Where(matches).Select(n => (n, true, 0L, "")));
+                results.Add(Matching(parts[1]).Select(n => (n, true, 0L, "")));
+            }
+        }
+
+        /// The tests the filter in the file keeps: those with a row that matches. None if it cannot be read.
+        private List<string> Matching(string file)
+        {
+            try
+            {
+                var matches = Filter.Parse(File.ReadAllText(file).Trim());
+                return byName.Where(test => test.Value.Any(uid => matches(nodes.FactsOf(uid)))).Select(test => test.Key).ToList();
+            }
+            catch (FormatException error)
+            {
+                Console.Error.WriteLine("dgf mtp worker: " + error.Message);
+                return new List<string>();
             }
         }
 
@@ -552,6 +565,7 @@ namespace DogFood.Mtp
     {
         private readonly object gate = new object();
         private readonly Dictionary<string, (string Name, string File)> known = new Dictionary<string, (string, string)>();
+        private readonly Dictionary<string, Facts> facts = new Dictionary<string, Facts>();
         private readonly Dictionary<string, string> state = new Dictionary<string, string>();
         private readonly Dictionary<string, Stopwatch> clocks = new Dictionary<string, Stopwatch>();
         private readonly Dictionary<string, long> times = new Dictionary<string, long>();
@@ -581,6 +595,7 @@ namespace DogFood.Mtp
             if (!known.ContainsKey(uid))
             {
                 known[uid] = (NameOf(change), Text(change, "location.file"));
+                facts[uid] = new Facts(known[uid].Name, change);
             }
             var execution = change.ExecutionState ?? "";
             if (execution == "in-progress")
@@ -621,6 +636,8 @@ namespace DogFood.Mtp
             }
             return clocks.TryGetValue(uid, out var clock) ? clock.ElapsedMilliseconds : 0;
         }
+
+        public Facts FactsOf(string uid) => facts[uid];
 
         /// Full test name → its node ids (one per row of a theory).
         public Dictionary<string, List<string>> Discovered()
@@ -672,41 +689,149 @@ namespace DogFood.Mtp
         }
     }
 
-    /// The test filters dgf passes: empty (every test), or names joined with
-    /// "|", each "FullyQualifiedName=name" or "FullyQualifiedName~part".
-    internal static class Filter
+    /// What a test filter can ask about one row of a test.
+    internal sealed class Facts
     {
-        public static Func<string, bool> Parse(string filter)
+        private readonly string name;
+        private readonly MtpTestNodeUpdate node;
+
+        public Facts(string name, MtpTestNodeUpdate node)
         {
-            if (filter.Length == 0)
+            this.name = name;
+            this.node = node;
+        }
+
+        /// The values of a property: a name, or those of the traits called so. "Category" and "TestCategory"
+        /// are the same, and MSTest reports a category as a trait without a value.
+        public IEnumerable<string> Values(string property)
+        {
+            switch (property)
+            {
+                case "FullyQualifiedName":
+                    return new[] { name };
+                case "DisplayName":
+                case "Name":
+                    return new[] { node.DisplayName ?? "" };
+                case "ClassName":
+                    return new[] { node.Node.TryGetValue("location.type", out var type) ? type?.ToString() ?? "" : "" };
+                case "Category":
+                case "TestCategory":
+                    return Traits().Where(t => t.Name == "Category" || t.Name == "TestCategory").Select(t => t.Value)
+                        .Concat(Traits().Where(t => t.Value.Length == 0).Select(t => t.Name));
+                default:
+                    return Traits().Where(t => t.Name == property).Select(t => t.Value);
+            }
+        }
+
+        private IEnumerable<(string Name, string Value)> Traits()
+        {
+            return node.Node.TryGetValue("traits", out var traits) && traits is System.Collections.IEnumerable list
+                ? list.OfType<IEnumerable<KeyValuePair<string, object?>>>().SelectMany(t => t).Select(t => (t.Key, t.Value?.ToString() ?? ""))
+                : Array.Empty<(string, string)>();
+        }
+    }
+
+    /// A test filter in the syntax of `dotnet test --filter`: "property=value" (or !=, ~, !~), joined with "&"
+    /// and "|", in parentheses, "\\" before a character that is part of a value. Empty keeps every test.
+    internal sealed class Filter
+    {
+        private readonly string text;
+        private int at;
+
+        private Filter(string text)
+        {
+            this.text = text;
+        }
+
+        public static Func<Facts, bool> Parse(string text)
+        {
+            if (text.Length == 0)
             {
                 return _ => true;
             }
-            var terms = filter.Split('|').Select(t => t.Trim().Trim('(', ')')).ToList();
-            return name => terms.Any(term =>
-            {
-                var equals = term.IndexOf('=');
-                var contains = term.IndexOf('~');
-                if (contains > 0 && (equals < 0 || contains < equals))
-                {
-                    return name.Contains(Unescape(term.Substring(contains + 1)));
-                }
-                return equals > 0 && name == Unescape(term.Substring(equals + 1));
-            });
+            var filter = new Filter(text);
+            var matches = filter.Either();
+            return filter.at == text.Length ? matches : throw filter.Unclear();
         }
 
-        private static string Unescape(string text)
+        private Func<Facts, bool> Either()
         {
-            var out_ = new StringBuilder(text.Length);
-            for (var i = 0; i < text.Length; i++)
+            var terms = new List<Func<Facts, bool>> { Both() };
+            while (Next('|'))
             {
-                if (text[i] == '\\' && i + 1 < text.Length)
-                {
-                    i++;
-                }
-                out_.Append(text[i]);
+                terms.Add(Both());
             }
-            return out_.ToString();
+            return test => terms.Any(t => t(test));
         }
+
+        private Func<Facts, bool> Both()
+        {
+            var terms = new List<Func<Facts, bool>> { One() };
+            while (Next('&'))
+            {
+                terms.Add(One());
+            }
+            return test => terms.All(t => t(test));
+        }
+
+        private Func<Facts, bool> One()
+        {
+            if (!Next('('))
+            {
+                return Condition();
+            }
+            var inner = Either();
+            return Next(')') ? inner : throw Unclear();
+        }
+
+        /// A value alone is a part of the full name.
+        private Func<Facts, bool> Condition()
+        {
+            var property = Word("=~!");
+            var not = Next('!');
+            var part = Next('~');
+            if (!part && !Next('='))
+            {
+                return not || property.Length == 0 ? throw Unclear() : Compare("FullyQualifiedName", property, false, true);
+            }
+            return Compare(property, Word(""), not, part);
+        }
+
+        private static Func<Facts, bool> Compare(string property, string value, bool not, bool part)
+        {
+            const StringComparison Same = StringComparison.OrdinalIgnoreCase;
+            return test => not != test.Values(property).Any(v => part ? v.Contains(value, Same) : v.Equals(value, Same));
+        }
+
+        /// The text up to an operator or one of `ends`, without its escapes.
+        private string Word(string ends)
+        {
+            var word = new StringBuilder();
+            for (; at < text.Length && "&|()".IndexOf(text[at]) < 0 && ends.IndexOf(text[at]) < 0; at++)
+            {
+                if (text[at] == '\\' && at + 1 < text.Length)
+                {
+                    at++;
+                }
+                word.Append(text[at]);
+            }
+            return word.ToString().Trim();
+        }
+
+        private bool Next(char expected)
+        {
+            while (at < text.Length && text[at] == ' ')
+            {
+                at++;
+            }
+            if (at == text.Length || text[at] != expected)
+            {
+                return false;
+            }
+            at++;
+            return true;
+        }
+
+        private FormatException Unclear() => new FormatException("the test filter is not clear at character " + (at + 1) + ": " + text);
     }
 }

@@ -13,7 +13,7 @@
 //                                 carries, not by its mutant
 //   tests<TAB>file[<TAB>folder]   file holding a VSTest test filter (empty: every test): run the matching
 //                                 tests; with a folder, record which mutants each test reaches there
-//   list<TAB>file                 the tests a filter on FullyQualifiedName or DisplayName keeps, as results
+//   list<TAB>file                 the tests a filter keeps, as results; none when that is not sure
 //   names<TAB>file[<TAB>folder]   run the tests named in the file, one per line; a folder records reach
 //   kill<TAB>file                 run the tests named in the file in that order, a class at a time, and
 //                                 stop at the first failure (a worker started with one mutant on)
@@ -220,7 +220,9 @@ namespace DogFood.Worker
             return dot > 0 ? method.Substring(0, dot) : method;
         }
 
-        /// The tests a filter on FullyQualifiedName or DisplayName keeps, with the test platform's own matching.
+        /// The tests a filter keeps, with the test platform's own matching; none when that is not sure to be
+        /// what the adapter would run: it keeps only some of the rows of a test or a test that runs only when
+        /// asked for by name, or it names a property no test has.
         internal static IEnumerable<string> Matching(IEnumerable<string> names, string filter, Func<string, IEnumerable<TestCase>> cases)
         {
             if (filter.Length == 0)
@@ -228,11 +230,59 @@ namespace DogFood.Worker
                 return names;
             }
             var expression = new Context(RunSettings(), filter).GetTestCaseFilter(null, null);
-            Func<string, TestProperty> property = name =>
-                name == "FullyQualifiedName" ? TestCaseProperties.FullyQualifiedName
-                : name == "DisplayName" ? TestCaseProperties.DisplayName
-                : TestProperty.Find(name);
-            return names.Where(n => cases(n).Any(c => expression.MatchTestCase(c, property))).ToList();
+            var asked = new Dictionary<string, bool>();
+            var kept = new List<string>();
+            foreach (var name in names)
+            {
+                var rows = cases(name).Select(row => expression.MatchTestCase(row, property => Ask(asked, row, property))).Distinct().ToList();
+                if (rows.Count > 1)
+                {
+                    return new string[0];
+                }
+                if (rows.Contains(true))
+                {
+                    if (cases(name).Any(IsExplicit))
+                    {
+                        return new string[0];
+                    }
+                    kept.Add(name);
+                }
+            }
+            return asked.Values.All(known => known) ? kept : new List<string>();
+        }
+
+        /// Whether NUnit runs the test only when it is asked for.
+        private static bool IsExplicit(TestCase test) => test.Properties.Any(p => p.Id == "NUnit.Explicit");
+
+        /// The value of a test's property, and a note of whether any test has it.
+        private static object Ask(Dictionary<string, bool> asked, TestCase test, string property)
+        {
+            var value = ValueOf(test, property);
+            bool known;
+            asked.TryGetValue(property, out known);
+            asked[property] = known || value != null;
+            return value;
+        }
+
+        /// What a filter compares with: a name, or the values of the test's traits and of the adapter's own
+        /// properties (NUnit and MSTest keep categories in "TestCategory"). Only xUnit knows "DisplayName".
+        private static object ValueOf(TestCase test, string property)
+        {
+            var adapter = test.ExecutorUri.ToString();
+            if (property == "FullyQualifiedName")
+            {
+                return test.FullyQualifiedName;
+            }
+            if (property == "DisplayName")
+            {
+                return adapter.Contains("xunit") ? test.DisplayName : null;
+            }
+            var label = property == "Category" && adapter.Contains("nunit") ? "TestCategory" : property;
+            var own = test.Properties.Where(p => p.Label == label).Select(p => test.GetPropertyValue(p));
+            var values = test.Traits.Where(t => t.Name == property).Select(t => t.Value)
+                .Concat(own.SelectMany(v => v as string[] ?? (v == null ? new string[0] : new[] { v.ToString() })))
+                .Distinct().ToArray();
+            return values.Length == 0 ? null : values;
         }
 
         /// Runs the tests that match the filter, the way the test host does:
@@ -531,7 +581,28 @@ namespace DogFood.Worker
         public override IEnumerable<string> Names => byName.Keys;
 
         public override IEnumerable<string> Matching(string filter) =>
-            Program.Matching(byName.Keys, filter, n => new[] { new TestCase(n, new Uri("executor://dgf/xunit"), source) { DisplayName = n } });
+            filter.IndexOf("DisplayName", StringComparison.OrdinalIgnoreCase) >= 0 && NamesDiffer()
+                ? new string[0]
+                : Program.Matching(byName.Keys, filter, n => byName[n].Select(AsTestCase));
+
+        /// Whether the project's own xUnit settings give tests other display names than here.
+        private bool NamesDiffer()
+        {
+            var folder = Path.GetDirectoryName(source);
+            return new[] { "xunit.runner.json", Path.GetFileNameWithoutExtension(source) + ".xunit.runner.json" }
+                .Select(name => Path.Combine(folder, name))
+                .Any(file => File.Exists(file) && File.ReadAllText(file).IndexOf("methodDisplay", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private TestCase AsTestCase(Xunit.Abstractions.ITestCase test)
+        {
+            var found = new TestCase(Name(test), new Uri("executor://dgf/xunit"), source) { DisplayName = test.DisplayName };
+            foreach (var trait in test.Traits)
+            {
+                found.Traits.AddRange(trait.Value.Select(value => new Trait(trait.Key, value)));
+            }
+            return found;
+        }
 
         public override void Run(IEnumerable<string> names, Recorder recorder)
         {

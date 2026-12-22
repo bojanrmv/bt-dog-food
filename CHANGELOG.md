@@ -13,6 +13,7 @@ Faster:
 - `dgf mutate --run`: a mutant gets its next tests as soon as a place is free. It waited until every test run of its round was done, so one test that hung held back all others until its time limit.
 - `dgf mutate --run` with Vitest 3 or later: survivors are confirmed side by side, one run for many of them, where each had a run of its own after the other. Each still has its test files in processes of their own. Packages with `isolate: false` or several Vitest projects keep a run per survivor.
 - `dgf mutate --run` after a change to a test file: a survivor runs only with the tests that are new or changed, where it ran with every test again. A change to a helper, a fixture or a data file of the tests still counts for all of them. A mutant whose killing test changed tries that test first. `--rerun-survivors` and `--no-cache` run every test, as before.
+- `dgf mutate --run` on C# with a test filter on categories, traits or other properties (`Category!=Slow`): the run that finds which tests reach which mutants is split over several workers, as it was only without such a filter.
 
 Fixed:
 
@@ -22,6 +23,7 @@ Fixed:
 - `dgf analyze` on Rust counts each `&&` of a `let` chain (`if let Some(x) = a && b`), so some scores go up.
 - Cognitive complexity in C# and TypeScript: a `?:` inside the last part of another, and a loop right after `else`, count as nested, so some scores go up.
 - `dgf mutate` on C#: a mutant in a method that fills a static value on first use (`built ??= Build()`) gets the same verdict in every run. It ran only with the test that happened to ask for the value first; now it runs with every test.
+- `dgf mutate` on Microsoft.Testing.Platform projects (xUnit v3, the MSTest runner, TUnit): test filters have the whole syntax of `dotnet test --filter`. `!=`, `!~`, `&` and categories ran the wrong tests or none.
 - `dgf hook install` and the VS Code extension work on Windows with a `dgf` from `dotnet tool install -g dgf`, and the hook with one from a tool manifest. The hook blocked every commit, and the extension did not start. Run `dgf hook install` again in repositories that have the hook.
 - `dgf changes --staged`, so the hook too, works before a repository's first commit.
 - HTML reports: totals fit on a phone, empty cards stay hidden, and no function name can leave a page blank. The highest score has the colour of the function's own status, the changes chart shows the biggest changes in the colours of its legend, and long mutation and changes tables show 100 rows at a time. Mutants can be searched.

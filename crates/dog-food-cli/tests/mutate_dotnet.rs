@@ -256,6 +256,13 @@ fn mutation_runs_in_sets_on_xunit_v3() {
         "killed",
         "{report}"
     );
+    // Filters have the syntax of `dotnet test --filter`, here too.
+    let filter = "Category!=Quick&FullyQualifiedName!~Nested";
+    let (_, filtered) = run(root, &["--no-cache", "--test-filter", filter]);
+    let filtered = |function, line, change| outcome(&filtered, function, line, change);
+    assert_eq!(filtered("Calc.Add", 9, "+ -> -"), "no-coverage");
+    assert_eq!(filtered("Calc.Half", 62, "/ -> *"), "no-coverage");
+    assert_eq!(filtered("Calc.IsAdult", 11, ">= -> >"), "killed");
     let build = report["functions"]
         .as_array()
         .unwrap()

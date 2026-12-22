@@ -6,6 +6,7 @@ namespace Calc.Tests;
 public class CalcTests
 {
     [Fact]
+    [Trait("Category", "Quick")]
     public void Adds() => Assert.Equal(5, Calc.Add(2, 3));
 
     [Theory]

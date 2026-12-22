@@ -256,7 +256,7 @@ impl Dotnet {
                 .or_else(|_| pool.take(target))
                 .map_err(|why| format!("{}: {why}", project.assembly))?,
         };
-        if let (Ask::Reach(reached), true) = (ask, splittable(filter)) {
+        if let Ask::Reach(reached) = ask {
             return self.reach_split(
                 project, target, worker, filter, reached, limit, folder, index,
             );
@@ -1442,18 +1442,6 @@ impl Fills {
     }
 }
 
-/// Whether the worker can match `filter` itself: none, or conditions on
-/// FullyQualifiedName and DisplayName only.
-fn splittable(filter: Option<&str>) -> bool {
-    filter.is_none_or(|f| {
-        f.split(['|', '&']).all(|term| {
-            let term = term.trim().trim_start_matches(['(', '!']);
-            let name = term.split(['=', '~', '!']).next().unwrap_or("").trim();
-            term.is_empty() || matches!(name, "FullyQualifiedName" | "DisplayName")
-        })
-    })
-}
-
 /// An error naming the test projects no worker can serve, if any.
 /// Why none of the test projects can run.
 fn unservable(found: &[(&Project, Result<Found, String>)]) -> String {
@@ -2473,12 +2461,6 @@ mod tests {
         let path = dir.path().join("times.tsv");
         std::fs::write(&path, "ms\tproject\ttest\n20000\tA.Tests\tA.U.a\n").unwrap();
         assert_eq!(read_times(&path), times);
-        assert!(splittable(None));
-        assert!(splittable(Some("FullyQualifiedName~Pricing|DisplayName=x")));
-        assert!(splittable(Some(
-            "(FullyQualifiedName!~Slow)&FullyQualifiedName~A"
-        )));
-        assert!(!splittable(Some("Category=Unit")));
     }
 
     #[test]
