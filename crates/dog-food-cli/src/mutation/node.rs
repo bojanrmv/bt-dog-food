@@ -74,6 +74,8 @@ pub struct NodeTests {
     /// Whether one run can load a test file several times, each in a process
     /// of its own.
     copies: AtomicBool,
+    /// Whether test files share the modules they load.
+    shares: AtomicBool,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
 }
@@ -193,6 +195,7 @@ impl NodeTests {
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
+            shares: AtomicBool::new(false),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -273,9 +276,9 @@ impl NodeTests {
                     &format!("--reporter={server}"),
                     "--coverage.enabled=false",
                 ])
-                .env("DGF_MUTATED", self.mutated_files())
-                .envs(warm::runner_file(&self.package).map(|f| ("DGF_RUNNER", f))),
+                .env("DGF_MUTATED", self.mutated_files()),
         };
+        command.envs(warm::runner_file(&self.package).map(|f| ("DGF_RUNNER", f)));
         command
     }
 
@@ -390,6 +393,7 @@ impl NodeTests {
             files: &[],
             env: &[],
             own: false,
+            alone: false,
             report: &report,
             log: &log,
             folder: &folder,
@@ -436,6 +440,7 @@ impl NodeTests {
                 if index == 0 {
                     self.repeats.store(warm.can.repeat, Ordering::Relaxed);
                     self.copies.store(warm.can.copy, Ordering::Relaxed);
+                    self.shares.store(warm.can.shares, Ordering::Relaxed);
                 }
                 *slot = Slot::Running(warm);
                 WarmStart::Ran(status)
@@ -527,6 +532,7 @@ impl NodeTests {
                     files: &files,
                     env,
                     own: env.iter().any(|(name, _)| OWN_RUNNER.contains(name)),
+                    alone: env.iter().any(|(name, _)| *name == "DGF_ALONE"),
                     report: &report,
                     log: &log,
                     folder,
@@ -1232,6 +1238,10 @@ impl Engine for NodeTests {
         self.repeats_tests() && self.copies.load(Ordering::Relaxed)
     }
 
+    fn loads_apart(&self) -> bool {
+        self.confirms_together() && !self.shares.load(Ordering::Relaxed)
+    }
+
     fn load_alone(
         &self,
         loads: &[(String, usize)],
@@ -1934,6 +1944,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
+            shares: AtomicBool::new(false),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Vitest,
@@ -1992,6 +2003,7 @@ process.exit(1);
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
+            shares: AtomicBool::new(false),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Jest,
@@ -2351,6 +2363,7 @@ process.exit(1);
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
+            shares: AtomicBool::new(false),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -2382,6 +2395,7 @@ process.exit(1);
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
+            shares: AtomicBool::new(false),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2535,6 +2549,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
+            shares: AtomicBool::new(false),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,

@@ -107,6 +107,7 @@ fn mutation_runs_on_a_vitest_package() {
     assert_eq!(outcome(&tested, "isAdult", 11, ">= -> >"), "killed");
     assert_eq!(outcome(&tested, "notify", 36, "> -> >="), "survived");
     assert_eq!(tested["tally"], again["tally"], "{tested}");
+    assert!(tested["cached"].as_u64().unwrap() > 0, "{tested}");
     assert!(runs(&tested) < runs(&again), "{tested}");
 
     // Survivors are confirmed side by side: far fewer runs than survivors.
@@ -161,4 +162,12 @@ fn mutation_runs_on_a_vitest_package() {
     assert_eq!(verdicts(&many), verdicts(&one));
     assert!(verdicts(&many).len() > 8, "{many}");
     assert!(runs(&many) < runs(&one), "{many}");
+
+    // Test files that share a process give the same verdicts, in few runs too.
+    let config = root.join("vitest.config.mjs");
+    std::fs::write(&config, "export default { test: { isolate: false } };\n").unwrap();
+    let (_, shared) = run(root, &["--no-cache"]);
+    std::fs::remove_file(&config).unwrap();
+    assert_eq!(report["tally"], shared["tally"], "{shared}");
+    assert!(runs(&shared) < runs(&alone), "{shared}");
 }
