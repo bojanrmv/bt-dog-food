@@ -74,6 +74,20 @@ test("stopping a run stops what it started too", async t => {
   assert.throws(() => dgf.report(result), { stopped: true });
 });
 
+test("on Windows, the program behind a .NET tool's shim is started", { skip: process.platform !== "win32" }, async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "dgf vscode test-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const real = path.join(folder, ".store", "dgf.exe");
+  fs.mkdirSync(path.dirname(real));
+  fs.copyFileSync(process.execPath, real);
+  const shim = path.join(folder, "dgf.cmd");
+  fs.writeFileSync(shim, '@echo off\r\n"%~dp0.store\\dgf.exe" %*');
+  assert.equal(dgf.executable("dgf", { PATH: `C:\\nowhere;${folder}` }), real);
+  assert.equal(dgf.executable("other", { PATH: folder }), "other");
+  const result = await dgf.start(shim, ["-p", "6 * 7"], { cwd: folder }).done;
+  assert.equal(result.stdout.trim(), "42");
+});
+
 test("a program that is not there is an error, not a hang", async () => {
   const run = dgf.start(path.join(os.tmpdir(), "no-such-dgf"), [], { cwd: os.tmpdir() });
   await assert.rejects(run.done, { code: "ENOENT" });

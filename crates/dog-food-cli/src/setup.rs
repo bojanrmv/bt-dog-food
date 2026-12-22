@@ -7,12 +7,18 @@ use crate::git;
 
 const HOOK_MARKER: &str = "Installed by dog-food";
 
-/// The pre-commit hook: compares what is staged with HEAD.
+/// The pre-commit hook: compares what is staged with HEAD. A global .NET tool
+/// is only `dgf.cmd` on Windows, which `sh` does not find as `dgf`; one from a
+/// tool manifest is not on the PATH at all. `command -v` does not see a `.cmd`
+/// that `sh` can run, so each is tried.
 const HOOK: &str = "#!/bin/sh
 # Installed by dog-food (dgf hook install). Remove with: dgf hook uninstall
 # Blocks a commit that adds a function above the fail limit or makes one worse.
 # Skip it once with: git commit --no-verify
-exec dgf changes --staged
+for dgf in dgf dgf.cmd; do
+  if $dgf --version >/dev/null 2>&1; then exec $dgf changes --staged; fi
+done
+exec dotnet tool run dgf -- changes --staged
 ";
 
 /// The Claude Code skill that teaches the agent to use and read dgf.
@@ -137,7 +143,7 @@ mod tests {
         let path = install_hook(dir.path(), false).unwrap();
         assert!(std::fs::read_to_string(&path)
             .unwrap()
-            .contains("dgf changes --staged"));
+            .contains("$dgf changes --staged"));
         // Reinstalling our own hook is fine.
         install_hook(dir.path(), false).unwrap();
         uninstall_hook(dir.path()).unwrap();
@@ -149,6 +155,45 @@ mod tests {
             .contains("--force"));
         assert!(uninstall_hook(dir.path()).is_err());
         install_hook(dir.path(), true).unwrap();
+    }
+
+    /// Runs the hook where the only `dgf` is the file `name` with `body`;
+    /// returns what it printed.
+    fn hook_with(name: &str, body: &str) -> String {
+        let dir = repo();
+        let hook = install_hook(dir.path(), false).unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(tools.join(name), body).unwrap();
+        make_executable(&tools.join(name)).unwrap();
+        // git runs hooks with its own `sh`, on Windows too.
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "alias.hook-test=!f() { PATH=\"$TOOLS:/usr/bin:/bin\" sh \"$HOOK\"; }; f",
+            ])
+            .arg("hook-test")
+            .env("TOOLS", "./tools")
+            .env("HOOK", hook.to_string_lossy().replace('\\', "/"))
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        String::from_utf8_lossy(&said).trim().to_string()
+    }
+
+    #[test]
+    fn the_hook_finds_dgf_however_it_was_installed() {
+        let script = |said: &str| format!("#!/bin/sh\necho {said} $*\n");
+        assert_eq!(hook_with("dgf", &script("tool")), "tool changes --staged");
+        assert_eq!(
+            hook_with("dotnet", &script("manifest")),
+            "manifest tool run dgf -- changes --staged"
+        );
+        if cfg!(windows) {
+            let shim = "@echo off\r\necho shim %*\r\n";
+            assert_eq!(hook_with("dgf.cmd", shim), "shim changes --staged");
+        }
     }
 
     #[test]

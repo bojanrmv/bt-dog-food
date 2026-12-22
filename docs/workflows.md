@@ -85,6 +85,7 @@ A snapshot holds the time, commit, branch, summary numbers and every function's 
 A job that checks a repository with the released `dgf`:
 
 ```yaml
+# the job needs: permissions: { contents: read, security-events: write }
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }                       # dgf changes needs the base branch
 - uses: actions/setup-dotnet@v4
@@ -92,9 +93,11 @@ A job that checks a repository with the released `dgf`:
 - run: dotnet tool install -g dgf --version 0.1.10   # pin it: a new release cannot change the gate
 - run: dgf analyze --format markdown >> "$GITHUB_STEP_SUMMARY"          # fails above the limits
 - run: dgf changes --base "origin/${{ github.base_ref }}" --format markdown >> "$GITHUB_STEP_SUMMARY"
-  if: github.event_name == 'pull_request'
-- run: dgf analyze --format sarif -o dgf.sarif
+  if: always() && github.event_name == 'pull_request'
+- run: dgf analyze --format sarif -o dgf.sarif || true                 # the steps above decide
+  if: always()
 - uses: github/codeql-action/upload-sarif@v3      # functions above a limit as PR annotations
+  if: always()
   with: { sarif_file: dgf.sarif, category: dog-food }
 ```
 

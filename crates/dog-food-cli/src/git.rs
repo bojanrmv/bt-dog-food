@@ -109,6 +109,10 @@ pub fn default_base(root: &Path) -> Option<String> {
 /// count as this branch's changes.
 pub fn merge_base(root: &Path, base: &str) -> Result<(String, Option<String>), String> {
     if !exists(root, base) {
+        if base == "HEAD" {
+            // No commit yet: everything is new.
+            return Ok((empty_tree(root)?, None));
+        }
         return Err(format!(
             "base `{base}` not found; pass another one with --base"
         ));
@@ -134,6 +138,13 @@ pub fn merge_base(root: &Path, base: &str) -> Result<(String, Option<String>), S
         short(root, &later),
     );
     Ok((later, Some(note)))
+}
+
+/// The id of a tree without files, which git knows in every repository.
+fn empty_tree(root: &Path) -> Result<String, String> {
+    run(root, &["hash-object", "-t", "tree", "--stdin"])
+        .map(first_line)?
+        .ok_or_else(|| "git has no empty tree".to_string())
 }
 
 fn fork_point(root: &Path, base: &str) -> Result<String, String> {
@@ -596,6 +607,19 @@ rename to new/Name.cs
             dropped.sort();
             (kept, dropped)
         }
+    }
+
+    #[test]
+    fn before_the_first_commit_everything_staged_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), &["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join("A.cs"), "class A { }\n").unwrap();
+        run(dir.path(), &["add", "A.cs"]).unwrap();
+        let (base, note) = merge_base(dir.path(), "HEAD").unwrap();
+        assert_eq!(note, None);
+        let (files, _) = own_changes(dir.path(), &base, &["HEAD".into()], true).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["A.cs"]);
     }
 
     #[test]

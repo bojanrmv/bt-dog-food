@@ -3,14 +3,38 @@
 "use strict";
 
 const { spawn, execFile } = require("child_process");
+const fs = require("fs");
+const path = require("path");
 
 const WINDOWS = process.platform === "win32";
+
+/* The program to start for `file`. On Windows, `dotnet tool install` puts a dgf.cmd on the PATH,
+   which only a shell can start: this finds the dgf.exe that it names. */
+function executable(file, env = process.env, windows = WINDOWS) {
+  if (!windows) return file;
+  const found = places(file, env).find(place => fs.existsSync(place));
+  if (!found) return file;
+  return /\.cmd$/i.test(found) ? behindShim(found) || file : found;
+}
+
+/* Where Windows looks for the program `file`, in order. */
+function places(file, env) {
+  const folders = /[\\/]/.test(file) ? [""] : (env.PATH || env.Path || "").split(";").filter(Boolean);
+  const endings = path.extname(file) ? [""] : [".exe", ".cmd"];
+  return folders.flatMap(folder => endings.map(ending => path.join(folder, file + ending)));
+}
+
+/* The .exe a shim starts: its line `"%~dp0.store\dgf\...\dgf.exe" %*`. */
+function behindShim(shim) {
+  const line = /"%~dp0([^"]+\.exe)"/i.exec(fs.readFileSync(shim, "utf8"));
+  return line && path.join(path.dirname(shim), line[1]);
+}
 
 /* Starts dgf. `done` resolves to { code, stdout, stderr }; `stop()` ends the run. */
 function start(file, args, { cwd, progress = () => {} }) {
   // DGF_PROGRESS: dgf only reports its steps to a terminal unless asked.
   // Off Windows it leads its own process group, so stop() reaches its children.
-  const child = spawn(file, args, { cwd, env: { ...process.env, DGF_PROGRESS: "1" }, windowsHide: true, detached: !WINDOWS });
+  const child = spawn(executable(file), args, { cwd, env: { ...process.env, DGF_PROGRESS: "1" }, windowsHide: true, detached: !WINDOWS });
   const out = [];
   const err = [];
   const lines = splitter(progress);
@@ -73,4 +97,4 @@ function failure(result) {
   return said.slice(-3).join(" ").trim() || `dgf ended with code ${result.code} and no report`;
 }
 
-module.exports = { start, report, failure };
+module.exports = { start, executable, report, failure };
