@@ -231,24 +231,12 @@ namespace DogFood.Worker
             }
             var expression = new Context(RunSettings(), filter).GetTestCaseFilter(null, null);
             var asked = new Dictionary<string, bool>();
-            var kept = new List<string>();
-            foreach (var name in names)
-            {
-                var rows = cases(name).Select(row => expression.MatchTestCase(row, property => Ask(asked, row, property))).Distinct().ToList();
-                if (rows.Count > 1)
-                {
-                    return new string[0];
-                }
-                if (rows.Contains(true))
-                {
-                    if (cases(name).Any(IsExplicit))
-                    {
-                        return new string[0];
-                    }
-                    kept.Add(name);
-                }
-            }
-            return asked.Values.All(known => known) ? kept : new List<string>();
+            var kept = names.Select(name => new { name, rows = cases(name).ToList() })
+                .Select(test => new { test.name, test.rows, matching = test.rows.Count(row => expression.MatchTestCase(row, property => Ask(asked, row, property))) })
+                .Where(test => test.matching > 0)
+                .ToList();
+            var sure = asked.Values.All(known => known) && kept.All(test => test.matching == test.rows.Count && !test.rows.Any(IsExplicit));
+            return sure ? kept.Select(test => test.name) : new string[0];
         }
 
         /// Whether NUnit runs the test only when it is asked for.
@@ -268,21 +256,27 @@ namespace DogFood.Worker
         /// properties (NUnit and MSTest keep categories in "TestCategory"). Only xUnit knows "DisplayName".
         private static object ValueOf(TestCase test, string property)
         {
-            var adapter = test.ExecutorUri.ToString();
             if (property == "FullyQualifiedName")
             {
                 return test.FullyQualifiedName;
             }
             if (property == "DisplayName")
             {
-                return adapter.Contains("xunit") ? test.DisplayName : null;
+                return IsOf(test, "xunit") ? test.DisplayName : null;
             }
-            var label = property == "Category" && adapter.Contains("nunit") ? "TestCategory" : property;
-            var own = test.Properties.Where(p => p.Label == label).Select(p => test.GetPropertyValue(p));
-            var values = test.Traits.Where(t => t.Name == property).Select(t => t.Value)
-                .Concat(own.SelectMany(v => v as string[] ?? (v == null ? new string[0] : new[] { v.ToString() })))
-                .Distinct().ToArray();
+            var values = Values(test, property);
             return values.Length == 0 ? null : values;
+        }
+
+        private static bool IsOf(TestCase test, string framework) => test.ExecutorUri.ToString().Contains(framework);
+
+        private static string[] Values(TestCase test, string property)
+        {
+            var label = property == "Category" && IsOf(test, "nunit") ? "TestCategory" : property;
+            var own = test.Properties.Where(p => p.Label == label).Select(p => test.GetPropertyValue(p));
+            return test.Traits.Where(t => t.Name == property).Select(t => t.Value)
+                .Concat(own.Where(v => v != null).SelectMany(v => v as string[] ?? new[] { v.ToString() }))
+                .Distinct().ToArray();
         }
 
         /// Runs the tests that match the filter, the way the test host does:

@@ -683,7 +683,7 @@ namespace DogFood.Mtp
             return type.Length > 0 && method.Length > 0 ? type + "." + method : change.DisplayName ?? change.Uid ?? "";
         }
 
-        private static string Text(MtpTestNodeUpdate change, string key)
+        internal static string Text(MtpTestNodeUpdate change, string key)
         {
             return change.Node.TryGetValue(key, out var value) && value != null ? value.ToString() ?? "" : "";
         }
@@ -692,35 +692,36 @@ namespace DogFood.Mtp
     /// What a test filter can ask about one row of a test.
     internal sealed class Facts
     {
-        private readonly string name;
+        private readonly Dictionary<string, string> names;
         private readonly MtpTestNodeUpdate node;
 
         public Facts(string name, MtpTestNodeUpdate node)
         {
-            this.name = name;
+            var display = node.DisplayName ?? "";
+            names = new Dictionary<string, string>
+            {
+                ["FullyQualifiedName"] = name,
+                ["DisplayName"] = display,
+                ["Name"] = display,
+                ["ClassName"] = Nodes.Text(node, "location.type"),
+            };
             this.node = node;
         }
 
-        /// The values of a property: a name, or those of the traits called so. "Category" and "TestCategory"
-        /// are the same, and MSTest reports a category as a trait without a value.
+        /// The values of a property: a name, or those of the traits called so.
         public IEnumerable<string> Values(string property)
         {
-            switch (property)
+            if (names.TryGetValue(property, out var name))
             {
-                case "FullyQualifiedName":
-                    return new[] { name };
-                case "DisplayName":
-                case "Name":
-                    return new[] { node.DisplayName ?? "" };
-                case "ClassName":
-                    return new[] { node.Node.TryGetValue("location.type", out var type) ? type?.ToString() ?? "" : "" };
-                case "Category":
-                case "TestCategory":
-                    return Traits().Where(t => t.Name == "Category" || t.Name == "TestCategory").Select(t => t.Value)
-                        .Concat(Traits().Where(t => t.Value.Length == 0).Select(t => t.Name));
-                default:
-                    return Traits().Where(t => t.Name == property).Select(t => t.Value);
+                return new[] { name };
             }
+            return property is "Category" or "TestCategory" ? Categories() : Traits().Where(t => t.Name == property).Select(t => t.Value);
+        }
+
+        /// "Category" and "TestCategory" are the same, and MSTest reports a category as a trait without a value.
+        private IEnumerable<string> Categories()
+        {
+            return Traits().Where(t => t.Value.Length == 0 || t.Name is "Category" or "TestCategory").Select(t => t.Value.Length == 0 ? t.Name : t.Value);
         }
 
         private IEnumerable<(string Name, string Value)> Traits()
