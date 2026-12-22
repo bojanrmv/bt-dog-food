@@ -5,17 +5,37 @@
 //!
 //! There are no rounds: a mutant whose pack is done waits only for a free
 //! place, not for the other packs. Mutants that wait together are packed
-//! together, so a place that comes free early costs no larger packs.
+//! together, so a place that comes free early costs no larger packs. Nor does
+//! it wait for a slow test of its own pack: once its tests passed it goes on,
+//! and when the slow test takes far longer than it should, so do the mutants
+//! whose tests come after it. When no busy machine can be the reason, the pack
+//! stops there, and the slow test's mutant runs alone, with all its time.
+//!
+//! Mutants that have to run alone do so while no pack waits for the place. One
+//! whose test did not end goes before the packs: its run is likely the longest
+//! there is, and started last it would be all that is left to wait for.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use std::time::Duration;
 
+use super::worker::Quiet;
 use super::{
-    most_cut_short, next_tests, pack, progress, resolve, settle_survivors, Engine, Options, Pack,
-    PackRun, Ran, Reach, Resolved, RunResult, Runner, PACK_TESTS,
+    most_cut_short, next_tests, pack, pack_verdict, progress, resolve, settle_survivors, solo_done,
+    Engine, Options, Pack, PackRun, PackVerdict, Ran, Reach, Resolved, RunResult, Runner, SoloRun,
+    TestResults, PACK_TESTS,
 };
 
-/// What the packs left: the mutants for solo runs (each once), those of
+/// A test that takes this much longer than twice its normal time may never end.
+const LATE: Duration = Duration::from_secs(1);
+
+/// One that takes this much longer, with a processor free for all of it, is
+/// not worth waiting for.
+const STUCK: Duration = Duration::from_secs(2);
+
+/// What the queue left: the mutants for solo runs (each once), those of
 /// them that need a fresh process, those that only have to be confirmed as
 /// survivors, and per mutant the tests that ran and passed.
 #[derive(Default)]
@@ -28,6 +48,37 @@ pub struct Packed {
 
 type Killers = HashMap<usize, Vec<String>>;
 
+/// What takes a place.
+enum Job {
+    Pack(Pack, Arc<AtomicBool>),
+    /// A mutant alone, in a fresh process or not.
+    Alone(usize, bool),
+}
+
+/// What the runs tell the queue, with their place.
+enum News {
+    /// A pack is slow: what it reported so far, and since when nothing came.
+    Slow(usize, TestResults, Quiet),
+    Pack(usize, Result<Ran<PackRun>, String>),
+    Alone(usize, Alone),
+}
+
+struct Alone {
+    id: usize,
+    fresh: bool,
+    run: Result<Ran<SoloRun>, String>,
+    tag: String,
+}
+
+/// A pack that runs, without the mutants that went on before it was done.
+struct Running {
+    mutants: Vec<usize>,
+    tests: BTreeMap<usize, BTreeSet<String>>,
+    seen: TestResults,
+    /// Whether what it still has to say counts.
+    wanted: Arc<AtomicBool>,
+}
+
 struct Queue<'a> {
     engine: &'a dyn Engine,
     reach: &'a Reach,
@@ -37,6 +88,13 @@ struct Queue<'a> {
     ready: Vec<usize>,
     /// Packs that wait for a place.
     packs: VecDeque<Pack>,
+    /// The packs that run, by place.
+    running: HashMap<usize, Running>,
+    /// Whether mutants that have to run alone do so here: not where one run
+    /// can confirm many of them, or more runs fit once the packs are done.
+    alone: bool,
+    /// Those of them whose test did not end.
+    endless: BTreeSet<usize>,
     /// How often each mutant's pack was cut short.
     cut: HashMap<usize, u32>,
     /// Tests that carry one mutant per run.
@@ -71,6 +129,9 @@ pub fn run(
         killers,
         ready,
         packs: VecDeque::new(),
+        running: HashMap::new(),
+        alone: !engine.confirms_together() && places == options.jobs.max(1),
+        endless: BTreeSet::new(),
         cut: HashMap::new(),
         single: BTreeSet::new(),
         left: Packed {
@@ -86,40 +147,104 @@ pub fn run(
     Ok(left)
 }
 
+impl Running {
+    /// Takes out the mutants whose tests passed and, when the running test is
+    /// `late`, those whose tests come after it.
+    fn leave(&mut self, late: bool, found: &mut Resolved) {
+        let (tests, seen) = (&self.tests, &self.seen);
+        self.mutants
+            .retain(|&id| match pack_verdict(&tests[&id], id, seen) {
+                PackVerdict::Passed => {
+                    found.passed.push(id);
+                    false
+                }
+                PackVerdict::CutShort(ran) if late => {
+                    found.cut_short.push((id, ran));
+                    false
+                }
+                _ => true,
+            });
+    }
+}
+
 impl Queue<'_> {
     /// Keeps every place busy while there is something to run.
     fn work(&mut self, runner: &Runner, places: usize) {
         let mut free: BTreeSet<usize> = (0..places).collect();
-        let (sender, done) = channel();
+        let (sender, news) = channel();
         std::thread::scope(|scope| loop {
-            while let Some((place, pack)) = self.next(&mut free) {
+            while let Some((place, job)) = self.next(&mut free) {
                 let sender = sender.clone();
                 scope.spawn(move || {
-                    let run = runner.pack(&pack, &format!("p{place}"));
                     // Nobody listens any more only when the queue panicked.
-                    let _ = sender.send((place, pack, run));
+                    let _ = sender.send(run_job(runner, place, job, &sender));
                 });
             }
             if free.len() == places {
                 return;
             }
-            let Ok((place, pack, run)) = done.recv() else {
+            let Ok(news) = news.recv() else {
                 return;
             };
-            free.insert(place);
-            self.settle(place, &pack, run);
+            free.extend(self.take_in(news));
         });
     }
 
-    /// The next pack to run and its place, when there are both.
-    fn next(&mut self, free: &mut BTreeSet<usize>) -> Option<(usize, Pack)> {
+    /// Takes in what a run told; its place when it is done.
+    fn take_in(&mut self, news: News) -> Option<usize> {
+        match news {
+            News::Slow(place, results, quiet) => {
+                self.hear(place, results, quiet);
+                None
+            }
+            News::Pack(place, run) => {
+                self.settle(place, run);
+                Some(place)
+            }
+            News::Alone(place, alone) => {
+                self.settle_alone(alone);
+                Some(place)
+            }
+        }
+    }
+
+    /// The next thing to run and its place, when there are both.
+    fn next(&mut self, free: &mut BTreeSet<usize>) -> Option<(usize, Job)> {
         let place = *free.first()?;
         if self.packs.is_empty() {
             self.fill();
         }
-        let pack = self.packs.pop_front()?;
+        let job = match self.endless.pop_first() {
+            Some(id) => self.run_alone(id),
+            None => self.next_pack(place).or_else(|| self.next_alone())?,
+        };
         free.remove(&place);
-        Some((place, pack))
+        Some((place, job))
+    }
+
+    fn next_pack(&mut self, place: usize) -> Option<Job> {
+        let pack = self.packs.pop_front()?;
+        let running = Running {
+            mutants: pack.mutants.clone(),
+            tests: planned(&pack),
+            seen: TestResults::default(),
+            wanted: Arc::new(AtomicBool::new(true)),
+        };
+        let wanted = running.wanted.clone();
+        self.running.insert(place, running);
+        Some(Job::Pack(pack, wanted))
+    }
+
+    fn next_alone(&mut self) -> Option<Job> {
+        let id = self.left.solo.first().filter(|_| self.alone).copied()?;
+        Some(self.run_alone(id))
+    }
+
+    fn run_alone(&mut self, id: usize) -> Job {
+        self.left.solo.remove(&id);
+        self.left.survivors.retain(|survivor| *survivor != id);
+        let fresh = self.left.fresh.remove(&id) || self.engine.keeps_state(id);
+        Job::Alone(id, fresh)
     }
 
     /// Packs the mutants that are ready with their next tests. One with no
@@ -140,16 +265,52 @@ impl Queue<'_> {
         self.packs.extend(packs);
     }
 
+    /// Takes in what a slow pack reported so far. Mutants that need not wait
+    /// for the rest go on; what the pack still says about them does not count.
+    fn hear(&mut self, place: usize, results: TestResults, quiet: Quiet) {
+        let Some(running) = self.running.get_mut(&place) else {
+            return;
+        };
+        running.seen.add(results);
+        running.seen.timed_out = true;
+        let running_now = &running.seen.running;
+        let times = running_now.iter().filter_map(|t| self.reach.times.get(t));
+        let normal = times.max().copied().unwrap_or_default() * 2;
+        let runs = !running_now.is_empty();
+        let free = quiet.time.mul_f64(f64::from(quiet.free) / 100.0);
+        if runs && free > normal + STUCK {
+            debug!("packs", "p{place}: stuck, stopped before its time limit");
+            running.wanted.store(false, Ordering::Relaxed);
+            let seen = running.seen.clone();
+            self.settle(place, Ok(Ran::Done(Some(seen))));
+            return;
+        }
+        let late = runs && quiet.time > normal + LATE;
+        let mut found = Resolved::default();
+        running.leave(late, &mut found);
+        let gone = found.passed.len() + found.cut_short.len();
+        if gone > 0 {
+            debug!("packs", "p{place}: slow, {gone} mutants go on without it");
+            let mut tests = running.tests.clone();
+            self.go_on(found, &mut tests);
+        }
+    }
+
     /// Records what a pack's run said about its mutants. One that the budget
     /// skipped leaves them with nothing.
-    fn settle(&mut self, place: usize, pack: &Pack, run: Result<Ran<PackRun>, String>) {
+    fn settle(&mut self, place: usize, run: Result<Ran<PackRun>, String>) {
+        let Some(mut pack) = self.running.remove(&place) else {
+            return;
+        };
         match run {
             Ok(Ran::Done(run)) => {
-                let tests = planned(pack);
-                let found = resolve(pack, &tests, &run, &mut self.result.outcomes, self.killers);
+                let outcomes = &mut self.result.outcomes;
+                let found = resolve(&pack.mutants, &pack.tests, &run, outcomes, self.killers);
                 let timed_out = run.as_ref().is_none_or(|r| r.timed_out);
-                debug!("packs", "p{place}: {}", found.summary(pack, timed_out));
-                self.go_on(found, tests);
+                let tests = pack.tests.values().map(BTreeSet::len).sum();
+                let summary = found.summary(tests, pack.mutants.len(), timed_out);
+                debug!("packs", "p{place}: {summary}");
+                self.go_on(found, &mut pack.tests);
             }
             Ok(Ran::Skipped) => debug!("packs", "p{place}: skipped, no time left"),
             Err(err) => {
@@ -159,12 +320,32 @@ impl Queue<'_> {
         }
     }
 
+    /// Records a run alone. One that cannot be trusted is followed by one in a
+    /// fresh process, which is final.
+    fn settle_alone(&mut self, alone: Alone) {
+        let Alone {
+            id,
+            fresh,
+            run,
+            tag,
+        } = alone;
+        let (engine, reach) = (self.engine, self.reach);
+        let again = solo_done(engine, id, run, &tag, reach, self.result, self.killers);
+        if again.is_some() && !fresh {
+            self.left.solo.insert(id);
+            self.left.fresh.insert(id);
+        }
+    }
+
     /// Sends each mutant a pack did not kill where it goes next.
-    fn go_on(&mut self, found: Resolved, mut tests: BTreeMap<usize, BTreeSet<String>>) {
+    fn go_on(&mut self, found: Resolved, tests: &mut BTreeMap<usize, BTreeSet<String>>) {
         for id in found.passed {
             let passed = tests.remove(&id).unwrap_or_default();
             self.left.tried.entry(id).or_default().extend(passed);
             self.ready.push(id);
+        }
+        if self.alone {
+            self.endless.extend(&found.undecided);
         }
         self.left.solo.extend(found.undecided);
         self.left.solo.extend(&found.fresh);
@@ -183,6 +364,30 @@ impl Queue<'_> {
     }
 }
 
+fn run_job(runner: &Runner, place: usize, job: Job, news: &Sender<News>) -> News {
+    match job {
+        Job::Pack(pack, wanted) => {
+            let run = runner.pack(&pack, &format!("p{place}"), &|results, quiet| {
+                let _ = news.send(News::Slow(place, results, quiet));
+                wanted.load(Ordering::Relaxed)
+            });
+            News::Pack(place, run)
+        }
+        Job::Alone(id, fresh) => {
+            let (run, tag) = runner.solo(id, fresh);
+            News::Alone(
+                place,
+                Alone {
+                    id,
+                    fresh,
+                    run,
+                    tag,
+                },
+            )
+        }
+    }
+}
+
 /// The tests `pack` tries on each of its mutants.
 pub fn planned(pack: &Pack) -> BTreeMap<usize, BTreeSet<String>> {
     let mut tests: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -190,4 +395,122 @@ pub fn planned(pack: &Pack) -> BTreeMap<usize, BTreeSet<String>> {
         tests.entry(*id).or_default().insert(test.clone());
     }
     tests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{passed, set, timed_reach, Fake};
+    use super::*;
+    use crate::mutation::TestRun;
+
+    /// Calls `check` with a queue that runs one pack of mutants 1 to 4 (tests
+    /// A to D).
+    fn with_pack<T>(check: impl FnOnce(&mut Queue) -> T) -> T {
+        let fake = Fake {
+            pack: Box::new(|_| Ok(None)),
+            solo: Box::new(|_| Ok((TestRun::Passed, TestResults::default()))),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let reach = timed_reach(&[(1, &["A"]), (2, &["B"]), (3, &["C"]), (4, &["D"])]);
+        let running = Running {
+            mutants: vec![1, 2, 3, 4],
+            tests: reach.by_mutant.clone().into_iter().collect(),
+            seen: TestResults::default(),
+            wanted: Arc::new(AtomicBool::new(true)),
+        };
+        check(&mut Queue {
+            engine: &fake,
+            reach: &reach,
+            result: &mut RunResult::default(),
+            killers: &mut Killers::new(),
+            ready: Vec::new(),
+            packs: VecDeque::new(),
+            running: HashMap::from([(0, running)]),
+            alone: true,
+            endless: BTreeSet::new(),
+            cut: HashMap::new(),
+            single: BTreeSet::new(),
+            left: Packed::default(),
+        })
+    }
+
+    /// When the pack is stopped on `results`: the mutants that go on, and
+    /// those that run alone.
+    fn hears(results: &TestResults, quiet: Quiet) -> Option<(Vec<usize>, Vec<usize>)> {
+        with_pack(|queue| {
+            let wanted = queue.running[&0].wanted.clone();
+            queue.hear(0, results.clone(), quiet);
+            queue.ready.sort_unstable();
+            let alone = queue.left.solo.iter().copied().collect();
+            (!wanted.load(Ordering::Relaxed)).then(|| (queue.ready.clone(), alone))
+        })
+    }
+
+    /// What goes on and what stays when the pack had `results` and then
+    /// nothing for `time`, on a busy machine; and what is left at its end.
+    fn go_on_after(results: &TestResults, time: Duration) -> (Vec<usize>, Vec<usize>, Packed) {
+        with_pack(|queue| {
+            queue.hear(0, results.clone(), Quiet { time, free: 0 });
+            let went = std::mem::take(&mut queue.ready);
+            let stayed = queue.running[&0].mutants.clone();
+            // The pack hits its time limit: only those that stayed are its to say.
+            let end = TestResults {
+                timed_out: true,
+                ..results.clone()
+            };
+            queue.settle(0, Ok(Ran::Done(Some(end))));
+            assert!(queue.ready.iter().all(|id| !went.contains(id)));
+            (went, stayed, std::mem::take(&mut queue.left))
+        })
+    }
+
+    #[test]
+    fn mutants_leave_a_slow_pack_when_nothing_of_theirs_is_left_in_it() {
+        // 1 passed, 2 is killed, 3 runs, and 4 comes after it.
+        let mut results = passed(&["A"]);
+        results.outcome.insert("B".into(), false);
+        results.running = set(&["C"]);
+        let (went, stayed, left) = go_on_after(&results, Duration::from_millis(500));
+        assert_eq!((went, stayed), (vec![1], vec![2, 3, 4]));
+        assert_eq!(left.tried[&1], set(&["A"]));
+        // C takes 30 ms without a mutant: after a second and that twice, 4 goes too.
+        let (went, stayed, left) = go_on_after(&results, Duration::from_secs(2));
+        assert_eq!((went, stayed), (vec![1, 4], vec![2, 3]));
+        assert_eq!(left.solo, BTreeSet::from([3]));
+    }
+
+    #[test]
+    fn a_failure_that_waits_for_its_check_keeps_its_mutant_in_the_pack() {
+        let mut results = passed(&["A", "D"]);
+        results.checking = set(&["B", "C"]);
+        let (went, stayed, _) = go_on_after(&results, Duration::from_secs(60));
+        assert_eq!((went, stayed), (vec![1, 4], vec![2, 3]));
+    }
+
+    #[test]
+    fn a_pack_whose_test_is_stuck_ends_at_once_unless_the_machine_is_busy() {
+        let mut results = passed(&["A"]);
+        results.running = set(&["B"]);
+        let quiet = |free| Quiet {
+            time: Duration::from_secs(4),
+            free,
+        };
+        assert_eq!(hears(&results, quiet(0)), None);
+        assert_eq!(hears(&results, quiet(40)), None);
+        // Mutant 2 runs alone; the others go on.
+        assert_eq!(hears(&results, quiet(80)), Some((vec![1, 3, 4], vec![2])));
+        // In the kill check, no test is stuck.
+        results.checking = std::mem::take(&mut results.running);
+        assert_eq!(hears(&results, quiet(100)), None);
+    }
+
+    #[test]
+    fn a_pass_without_the_mutant_does_not_let_it_leave() {
+        let mut results = passed(&["A"]);
+        results.activated = Some(BTreeSet::new());
+        results.running = set(&["B", "C", "D"]);
+        let (went, ..) = go_on_after(&results, Duration::from_secs(60));
+        assert!(went.is_empty());
+    }
 }

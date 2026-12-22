@@ -514,13 +514,32 @@ pub struct TestResults {
     pub timed_out: bool,
     /// Tests that had started and not reported when it stopped.
     pub running: BTreeSet<String>,
+    /// While it still runs: tests that failed and wait for the kill check.
+    pub checking: BTreeSet<String>,
     /// When it stopped at its time limit: for how much of its time nothing can
     /// have slowed it, in percent. A processor was free then, or it waited for
     /// something that never came (a lock, a task nobody completes).
     pub free: u8,
 }
 
+/// Hears what a pack's run reported while it still runs, and for how long
+/// nothing has come from it; says whether the rest is still wanted.
+pub type Heard<'a> = dyn Fn(TestResults, worker::Quiet) -> bool + Sync + 'a;
+
 impl TestResults {
+    /// Takes in what the same run reported later.
+    fn add(&mut self, later: TestResults) {
+        self.outcome.extend(later.outcome);
+        self.polluted.extend(later.polluted);
+        self.endless.extend(later.endless);
+        match (&mut self.activated, later.activated) {
+            (Some(known), Some(more)) => known.extend(more),
+            (known, more) => *known = more,
+        }
+        self.running = later.running;
+        self.checking = later.checking;
+    }
+
     pub fn of(outcome: HashMap<String, bool>) -> TestResults {
         TestResults {
             outcome,
@@ -565,7 +584,7 @@ impl TestResults {
     fn stopped_in(&self, test: &str, id: usize) -> bool {
         match &self.attempts {
             Some(attempts) => attempts.trying.contains(&(test.to_string(), id)),
-            None => !self.timed_out || self.running.contains(test),
+            None => !self.timed_out || self.running.contains(test) || self.checking.contains(test),
         }
     }
 }
@@ -675,6 +694,18 @@ pub trait Engine: Sync {
         limit: Duration,
         tag: &str,
     ) -> Result<PackRun, String>;
+    /// As [`Engine::pack`]; `heard` is told what the run reported so far while
+    /// one of its tests is slow, where the runner can tell.
+    fn pack_telling(
+        &self,
+        pack: &Pack,
+        reach: &Reach,
+        limit: Duration,
+        tag: &str,
+        _heard: &Heard,
+    ) -> Result<PackRun, String> {
+        self.pack(pack, reach, limit, tag)
+    }
     /// Runs `mutant` alone: with every test that reaches it, in a warm test
     /// process; or, when `fresh` or the mutant is reached outside any test,
     /// in a new process with the mutant on from the start, which stops at
@@ -1971,14 +2002,14 @@ struct Resolved {
 
 impl Resolved {
     /// What came of `pack`, for the debug log.
-    fn summary(&self, pack: &Pack, timed_out: bool) -> String {
+    fn summary(&self, tests: usize, mutants: usize, timed_out: bool) -> String {
         let open = self.passed.len() + self.cut_short.len();
         let undecided = self.undecided.len() + self.fresh.len();
         format!(
             "{} tests, {} mutants: {} killed, {open} go on, {undecided} undecided{}",
-            pack.plan.len(),
-            pack.mutants.len(),
-            pack.mutants.len() - open - undecided,
+            tests,
+            mutants,
+            mutants - open - undecided,
             if timed_out { " (timed out)" } else { "" }
         )
     }
@@ -2183,18 +2214,38 @@ impl<'a> Runner<'a> {
         })
     }
 
-    fn pack(&self, pack: &Pack, tag: &str) -> Result<Ran<PackRun>, String> {
+    fn pack(&self, pack: &Pack, tag: &str, heard: &Heard) -> Result<Ran<PackRun>, String> {
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
         self.within_budget(
             self.timeouts.limit(self.reach, Some(&tests))
                 + pack.repeats.mul_f64(self.timeouts.factor),
-            |limit| self.engine.pack(pack, self.reach, limit, tag),
+            |limit| {
+                self.engine
+                    .pack_telling(pack, self.reach, limit, tag, heard)
+            },
             |run| run.as_ref().is_none_or(|r| r.timed_out),
         )
     }
 
-    /// Each mutant's solo run and the tag of its last run; the mutants in
-    /// `fresh` run in a new process with the mutant on from the start.
+    /// The solo run of `id` and the tag of its last attempt; a `fresh` one is
+    /// in a new process with the mutant on from the start.
+    fn solo(&self, id: usize, fresh: bool) -> (Result<Ran<SoloRun>, String>, String) {
+        let tests = (!self.reach.outside.contains(&id))
+            .then(|| self.reach.by_mutant.get(&id))
+            .flatten();
+        let limit = self.timeouts.limit(self.reach, tests);
+        let solo = |limit: Duration, tag: &str| {
+            self.within_budget(
+                limit,
+                |limit| self.engine.solo(id, self.reach, fresh, limit, tag),
+                |run| run.0 == TestRun::TimedOut,
+            )
+        };
+        let tag = format!("s{id}{}", if fresh { "-fresh" } else { "" });
+        self.confirmed(limit, tag, solo)
+    }
+
+    /// Each mutant's solo run; the mutants in `fresh` run in a new process.
     fn solos(
         &self,
         ids: &[usize],
@@ -2203,20 +2254,7 @@ impl<'a> Runner<'a> {
         self.pool.install(|| {
             ids.par_iter()
                 .map(|&id| {
-                    let tests = (!self.reach.outside.contains(&id))
-                        .then(|| self.reach.by_mutant.get(&id))
-                        .flatten();
-                    let limit = self.timeouts.limit(self.reach, tests);
-                    let fresh = fresh.contains(&id);
-                    let solo = |limit: Duration, tag: &str| {
-                        self.within_budget(
-                            limit,
-                            |limit| self.engine.solo(id, self.reach, fresh, limit, tag),
-                            |run| run.0 == TestRun::TimedOut,
-                        )
-                    };
-                    let tag = format!("s{id}{}", if fresh { "-fresh" } else { "" });
-                    let (run, tag) = self.confirmed(limit, tag, solo);
+                    let (run, tag) = self.solo(id, fresh.contains(&id));
                     (id, run, tag)
                 })
                 .collect()
@@ -2353,13 +2391,13 @@ fn place(pack: &mut Pack, id: usize, tests: &BTreeSet<String>, reach: &Reach) {
     }
 }
 
-/// Records the mutants a pack killed, with their killing tests; the rest
+/// Records which of a pack's `mutants` it killed, with their killing tests; the rest
 /// passed their planned tests, could not be decided (a test did not
 /// report, or the run timed out), or need a fresh process (their only
 /// kills are polluted, or their mutant never took effect in a planned
 /// test).
 fn resolve(
-    pack: &Pack,
+    mutants: &[usize],
     planned: &BTreeMap<usize, BTreeSet<String>>,
     run: &PackRun,
     outcomes: &mut HashMap<usize, Outcome>,
@@ -2367,7 +2405,7 @@ fn resolve(
 ) -> Resolved {
     let Some(results) = run else {
         return Resolved {
-            undecided: pack.mutants.clone(),
+            undecided: mutants.to_vec(),
             ..Resolved::default()
         };
     };
@@ -2376,7 +2414,7 @@ fn resolve(
         leaking: attempts.map_or_else(BTreeSet::new, |a| a.leaking.clone()),
         ..Resolved::default()
     };
-    for &id in &pack.mutants {
+    for &id in mutants {
         match pack_verdict(&planned[&id], id, results) {
             PackVerdict::Decided(outcome, killed_by) => {
                 outcomes.insert(id, outcome);
@@ -2475,7 +2513,7 @@ mod tests {
         killers: &mut HashMap<usize, Vec<String>>,
     ) -> Resolved {
         let tests = reach.by_mutant.clone().into_iter().collect();
-        super::resolve(pack, &tests, run, outcomes, killers)
+        super::resolve(&pack.mutants, &tests, run, outcomes, killers)
     }
 
     fn reach(entries: &[(usize, &[&str])]) -> Reach {
@@ -2508,7 +2546,7 @@ mod tests {
         }
     }
 
-    fn set(tests: &[&str]) -> BTreeSet<String> {
+    pub fn set(tests: &[&str]) -> BTreeSet<String> {
         tests.iter().map(|t| t.to_string()).collect()
     }
 
@@ -2822,12 +2860,12 @@ mod tests {
     type SoloScript = Box<dyn Fn(usize) -> Result<SoloRun, String> + Send + Sync>;
 
     /// An engine whose packs and solo runs are scripted.
-    struct Fake {
-        pack: PackScript,
-        solo: SoloScript,
-        calls: std::sync::Mutex<Vec<String>>,
+    pub struct Fake {
+        pub pack: PackScript,
+        pub solo: SoloScript,
+        pub calls: std::sync::Mutex<Vec<String>>,
         /// The mutants in code that keeps state between runs.
-        stateful: Vec<usize>,
+        pub stateful: Vec<usize>,
     }
 
     impl Fake {
@@ -2876,12 +2914,12 @@ mod tests {
         }
     }
 
-    fn passed(tests: &[&str]) -> TestResults {
+    pub fn passed(tests: &[&str]) -> TestResults {
         TestResults::of(tests.iter().map(|t| (t.to_string(), true)).collect())
     }
 
     /// A reach where test `A` is the quickest, then `B`, then `C`.
-    fn timed_reach(entries: &[(usize, &[&str])]) -> Reach {
+    pub fn timed_reach(entries: &[(usize, &[&str])]) -> Reach {
         let mut reach = reach(entries);
         for (i, test) in ["A", "B", "C", "D"].iter().enumerate() {
             reach
@@ -2954,18 +2992,12 @@ mod tests {
         let mut result = RunResult::default();
         let mut killers = HashMap::new();
         let packed = packed(&fake, &[4], &reach, &options, &mut result, &mut killers).unwrap();
-        // Once in the solo list, and no pack after the one that timed out.
-        assert_eq!(packed.solo, BTreeSet::from([4]));
-        assert_eq!(fake.calls(), ["p0 A", "p0 B,C"]);
-        // Its first test passed, but it is not a survivor until every test has.
-        assert!(!result.outcomes.contains_key(&4));
+        // One run alone, which decides it, and no pack after the one that timed out.
+        assert_eq!(fake.calls(), ["p0 A", "p0 B,C", "s4 mutant 4"]);
+        assert!(packed.solo.is_empty());
         assert_eq!(packed.tried[&4], set(&["A"]));
-        // The solo run decides it.
-        let killers = test_mutants(&fake, &[4], &reach, &options, &mut result).unwrap();
         assert_eq!(result.outcomes[&4], Outcome::Survived);
         assert!(killers[&4].is_empty());
-        assert_eq!(fake.calls().last().unwrap(), "s4 mutant 4");
-        assert!(result.partial.is_empty());
     }
 
     #[test]
@@ -3028,6 +3060,33 @@ mod tests {
         let left = calls_with_two_places(&fake, &[(1, &["A"]), (2, &["A", "B", "C"])]);
         assert!(left.solo.is_empty());
         assert_eq!(left.tried[&2], set(&["A", "B", "C"]));
+    }
+
+    #[test]
+    fn a_run_alone_starts_while_a_pack_still_runs() {
+        // Mutant 1's pack cannot say; mutant 2's ends only once 1 ran alone.
+        let (sender, alone) = std::sync::mpsc::channel();
+        let alone = std::sync::Mutex::new(alone);
+        let fake = Fake {
+            pack: Box::new(move |pack| {
+                if pack.mutants == [1] {
+                    return Ok(None);
+                }
+                let waited = std::time::Duration::from_secs(20);
+                let ran = alone.lock().unwrap().recv_timeout(waited);
+                ran.expect("mutant 1 runs alone meanwhile");
+                Ok(Some(passed(&["A"])))
+            }),
+            solo: Box::new(move |_| {
+                sender.send(()).unwrap();
+                Ok((TestRun::Passed, passed(&["A"])))
+            }),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let left = calls_with_two_places(&fake, &[(1, &["A"]), (2, &["A"])]);
+        assert!(left.solo.is_empty());
+        assert!(fake.calls().contains(&"s1 mutant 1".to_string()));
     }
 
     #[test]

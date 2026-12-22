@@ -104,7 +104,7 @@ pub struct Row {
 }
 
 /// What a worker reported for one request.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Report {
     pub rows: Vec<Row>,
     /// After a plan: the (test, mutant) pairs whose mutant took effect.
@@ -116,6 +116,8 @@ pub struct Report {
     pub polluted: BTreeSet<String>,
     /// Tests that said they started and have reported no result.
     pub running: BTreeSet<String>,
+    /// Tests that failed and whose result waits for the kill check.
+    pub failed: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -144,7 +146,21 @@ pub enum Stuck {
     /// the limit (or its processor time is not known). For `free` percent of
     /// the time a processor was free.
     HeldBack { free: u8 },
+    /// It was stopped before its limit: nobody waits for the rest.
+    Unwanted,
 }
+
+/// How long nothing came from a request, and for how much of the request, in
+/// percent, a processor was free.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Quiet {
+    pub time: Duration,
+    pub free: u8,
+}
+
+/// Hears what a request reported so far while one of its tests is slow; says
+/// whether the rest is still wanted.
+pub type Tell<'a> = dyn Fn(&Report, Quiet) -> bool + 'a;
 
 impl Stuck {
     /// For how much of its time nothing can have slowed it, in percent (see
@@ -155,7 +171,7 @@ impl Stuck {
         match self {
             Stuck::Waiting => 100,
             Stuck::Busy { free } | Stuck::HeldBack { free } if !fresh => free,
-            Stuck::Busy { .. } | Stuck::HeldBack { .. } => 0,
+            Stuck::Busy { .. } | Stuck::HeldBack { .. } | Stuck::Unwanted => 0,
         }
     }
 
@@ -167,6 +183,7 @@ impl Stuck {
             }
             Stuck::Waiting => "timed out, waiting while processors stood idle".into(),
             Stuck::HeldBack { .. } => "timed out".into(),
+            Stuck::Unwanted => "stopped, its mutants went on without it".into(),
         }
     }
 
@@ -197,8 +214,10 @@ impl Report {
         } else if let Some(test) = line.strip_prefix("failed\t") {
             // Over, with its result still to come (after the kill check).
             self.running.remove(test.trim());
+            self.failed.insert(test.trim().to_string());
         } else if let Some(row) = row(line) {
             self.running.remove(&row.test);
+            self.failed.remove(&row.test);
             self.rows.push(row);
         }
     }
@@ -324,6 +343,33 @@ impl Silence {
     }
 }
 
+const SLOW: Duration = Duration::from_millis(250);
+
+/// Since when a request has had no news of its tests, and how long until that
+/// is told, again and again.
+struct Slow {
+    since: Instant,
+    next: Duration,
+}
+
+impl Slow {
+    fn new(now: Instant) -> Slow {
+        Slow {
+            since: now,
+            next: SLOW,
+        }
+    }
+
+    fn check(&mut self, now: Instant) -> Option<Duration> {
+        let quiet = now.duration_since(self.since);
+        if quiet < self.next {
+            return None;
+        }
+        self.next = quiet + SLOW;
+        Some(quiet)
+    }
+}
+
 fn megabytes(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
@@ -443,6 +489,12 @@ impl Worker {
     /// Sends `request` and waits for its results, at most `limit` (more when
     /// a busy machine held the worker back, as for any test run).
     pub fn request(&mut self, request: &str, limit: Duration) -> Reply {
+        self.request_telling(request, limit, &|_, _| true)
+    }
+
+    /// As [`Worker::request`]; while one of its tests is slow, `tell` hears
+    /// what was reported so far, and can stop it.
+    pub fn request_telling(&mut self, request: &str, limit: Duration, tell: &Tell) -> Reply {
         let sent = writeln!(self.stdin, "{request}").and_then(|()| self.stdin.flush());
         if sent.is_err() {
             return Reply::Crashed(Report::default());
@@ -452,13 +504,20 @@ impl Worker {
         let warm = self.warm;
         self.last_word = None;
         self.spare = exec::Spare::start();
-        let reply = self.wait(started, before, limit);
+        let reply = self.wait(started, before, limit, tell);
         self.trace(request, &reply, started, before, limit, warm);
         reply
     }
 
-    fn wait(&mut self, started: Instant, before: Option<Duration>, limit: Duration) -> Reply {
+    fn wait(
+        &mut self,
+        started: Instant,
+        before: Option<Duration>,
+        limit: Duration,
+        tell: &Tell,
+    ) -> Reply {
         let mut report = Report::default();
+        let mut slow = Slow::new(started);
         let mut silence = Silence::new(started);
         loop {
             match self.lines.recv_timeout(Duration::from_millis(20)) {
@@ -468,35 +527,56 @@ impl Worker {
                 }
                 Ok(line) => {
                     silence.heard(Instant::now());
-                    self.read(&line, &mut report);
+                    if self.read(&line, &mut report) {
+                        slow = Slow::new(Instant::now());
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => return Reply::Crashed(report),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if let Some(quiet) = silence.check(Instant::now()) {
-                debug!(
-                    "silent",
-                    "{}: no word for {:.0} s, not even its heartbeat, so its process is frozen or starved (processor {})",
-                    self.name,
-                    quiet.as_secs_f64(),
-                    self.used_since(before)
-                        .map_or("?".into(), |u| format!("{:.3} s", u.as_secs_f64()))
-                );
-            }
-            if let Some(why) = self.over(started, before, limit) {
+            self.note_silence(&mut silence, before);
+            let over = self.over(started, before, limit);
+            if let Some(why) = over.or_else(|| self.unwanted(&mut slow, &report, tell)) {
                 return Reply::TimedOut { why, report };
             }
         }
     }
 
-    fn read(&mut self, line: &str, report: &mut Report) {
+    /// Tells a slow request's news; whether the rest is not wanted any more.
+    fn unwanted(&self, slow: &mut Slow, report: &Report, tell: &Tell) -> Option<Stuck> {
+        let quiet = Quiet {
+            time: slow.check(Instant::now())?,
+            free: self.spare.free(),
+        };
+        (!tell(report, quiet)).then_some(Stuck::Unwanted)
+    }
+
+    /// Tells the log when the worker has said nothing at all for long.
+    fn note_silence(&self, silence: &mut Silence, before: Option<Duration>) {
+        if let Some(quiet) = silence.check(Instant::now()) {
+            debug!(
+                "silent",
+                "{}: no word for {:.0} s, not even its heartbeat, so its process is frozen or starved (processor {})",
+                self.name,
+                quiet.as_secs_f64(),
+                self.used_since(before)
+                    .map_or("?".into(), |u| format!("{:.3} s", u.as_secs_f64()))
+            );
+        }
+    }
+
+    /// Takes in a line; whether it was about a test.
+    fn read(&mut self, line: &str, report: &mut Report) -> bool {
         if let Some(said) = alive(line) {
             debug!("alive", "{} {said}", self.name);
             self.last_word = Some(said);
+            false
         } else if line.starts_with("stats\t") {
             self.stats = stats(line);
+            false
         } else {
             report.read(line);
+            true
         }
     }
 
@@ -722,6 +802,18 @@ mod tests {
         assert!(said.contains("no test running"), "{said}");
         assert_eq!(alive("alive\t5"), None);
         assert_eq!(alive("result\tA\tpassed\t1\t"), None);
+    }
+
+    #[test]
+    fn a_slow_test_is_told_again_and_again() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut slow = Slow::new(start);
+        let told: Vec<u64> = (0..20)
+            .map(|n| n * 50)
+            .filter(|ms| slow.check(at(*ms)).is_some())
+            .collect();
+        assert_eq!(told, [250, 500, 750]);
     }
 
     #[test]
