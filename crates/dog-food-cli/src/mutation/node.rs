@@ -8,11 +8,13 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::attempts::Attempts;
 use super::exec::{self, error_location, fresh_folder, lines_of, write_plan, Located};
 use super::sandbox::FileMutants;
 use super::types::{self, TypeCheck};
@@ -66,6 +68,8 @@ pub struct NodeTests {
     /// Vitest: the test files that import a mutated file, when the run
     /// without mutants took only those. They are every test from then on.
     narrowed: OnceLock<Narrowed>,
+    /// Vitest: the runner kept alive tries many mutants per test in one run.
+    repeats: AtomicBool,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
 }
@@ -180,6 +184,7 @@ impl NodeTests {
             jobs,
             budget,
             narrowed: OnceLock::new(),
+            repeats: AtomicBool::new(false),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -260,7 +265,8 @@ impl NodeTests {
                     &format!("--reporter={server}"),
                     "--coverage.enabled=false",
                 ])
-                .env("DGF_MUTATED", self.mutated_files()),
+                .env("DGF_MUTATED", self.mutated_files())
+                .envs(warm::runner_file(&self.package).map(|f| ("DGF_RUNNER", f))),
         };
         command
     }
@@ -375,6 +381,7 @@ impl NodeTests {
             free: &Cell::default(),
             files: &[],
             env: &[],
+            attempts: false,
             report: &report,
             log: &log,
             folder: &folder,
@@ -418,6 +425,9 @@ impl NodeTests {
                     "{name}: built and did its first run in {:.1} s; it stays alive for the mutants",
                     started.elapsed().as_secs_f64()
                 );
+                if index == 0 {
+                    self.repeats.store(warm.repeats, Ordering::Relaxed);
+                }
                 *slot = Slot::Running(warm);
                 WarmStart::Ran(status)
             }
@@ -507,6 +517,7 @@ impl NodeTests {
                     free: &free,
                     files: &files,
                     env,
+                    attempts: env.iter().any(|(name, _)| *name == "DGF_ATTEMPTS"),
                     report: &report,
                     log: &log,
                     folder,
@@ -646,6 +657,35 @@ impl NodeTests {
         }
     }
 
+    /// What a run that repeated tests shows. When no mutant took effect in it,
+    /// dgf's runner does not work here: nothing of the run counts, and later runs
+    /// carry one mutant per test.
+    fn attempts_of(&self, attempted: &str, took_effect: &str, timed_out: bool) -> PackRun {
+        let exec::Noted { activated, endless } = exec::Noted::read(took_effect);
+        let works = !activated.is_empty();
+        if !works && timed_out {
+            return None;
+        }
+        if !works {
+            debug!(
+                "warm",
+                "repeating tests does not work here: one mutant per test from here on"
+            );
+            self.repeats.store(false, Ordering::Relaxed);
+        }
+        Some(TestResults {
+            attempts: Some(if works {
+                Attempts::read(attempted)
+            } else {
+                Attempts::default()
+            }),
+            activated: Some(activated),
+            endless,
+            timed_out,
+            ..TestResults::default()
+        })
+    }
+
     /// What the run without mutants, which took `wall`, says about reach.
     fn reach_of(
         &self,
@@ -670,6 +710,15 @@ impl NodeTests {
             .package
             .strip_prefix(&self.sandbox)
             .unwrap_or(Path::new(""));
+        // A repeat costs little more than the test: its file is loaded once.
+        let again = match self.repeats_tests() {
+            true => report
+                .times
+                .iter()
+                .map(|(t, time)| (t.clone(), *time * 2))
+                .collect(),
+            false => HashMap::new(),
+        };
         let mut reach = Reach {
             failing: failing_tests(&report.outcome),
             flaky,
@@ -689,6 +738,7 @@ impl NodeTests {
             startup,
             duration: wall,
             whole_homes: true,
+            again,
             hits: exec::Hits::read(reached),
             ..Reach::default()
         };
@@ -1152,6 +1202,10 @@ fn pack_results(
 }
 
 impl Engine for NodeTests {
+    fn repeats_tests(&self) -> bool {
+        self.repeats.load(Ordering::Relaxed)
+    }
+
     fn confirms_survivors(&self) -> bool {
         true
     }
@@ -1221,21 +1275,28 @@ impl Engine for NodeTests {
         tag: &str,
     ) -> Result<PackRun, String> {
         let folder = fresh_folder(&self.sandbox, tag)?;
+        let repeats = self.repeats_tests();
         let plan = folder.join("plan.txt");
         write_plan(&plan, &pack.plan, &reach.hits)?;
         let activated = folder.join("activated.txt");
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
         let files = self.files_for(&tests, reach);
-        let (status, report) = self.run(
-            &files,
-            &[
-                ("DGF_PLAN", plan.to_string_lossy().into_owned()),
-                ("DGF_ACTIVATED", activated.to_string_lossy().into_owned()),
-            ],
-            limit,
-            &folder,
-        )?;
+        let attempted = folder.join("attempted.txt");
+        let path = |file: &Path| file.to_string_lossy().into_owned();
+        let mut env = vec![("DGF_ACTIVATED", path(&activated))];
+        if repeats {
+            env.push(("DGF_ATTEMPTS", path(&plan)));
+            env.push(("DGF_ATTEMPTED", path(&attempted)));
+        } else {
+            env.push(("DGF_PLAN", path(&plan)));
+        }
+        let (status, report) = self.run(&files, &env, limit, &folder)?;
         let took_effect = std::fs::read_to_string(&activated).unwrap_or_default();
+        if repeats {
+            let attempted = std::fs::read_to_string(&attempted).unwrap_or_default();
+            let timed_out = status == TestRun::TimedOut;
+            return Ok(self.attempts_of(&attempted, &took_effect, timed_out));
+        }
         Ok((status != TestRun::TimedOut)
             .then(|| pack_results(report.outcome, &pack.plan, &took_effect)))
     }
@@ -1818,6 +1879,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             jobs: 1,
             budget: Budget::default(),
             narrowed: OnceLock::new(),
+            repeats: AtomicBool::new(false),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Vitest,
@@ -1874,6 +1936,7 @@ process.exit(1);
             jobs: 1,
             budget: Budget::default(),
             narrowed: OnceLock::new(),
+            repeats: AtomicBool::new(false),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Jest,
@@ -2231,6 +2294,7 @@ process.exit(1);
             jobs: 1,
             budget: Budget::default(),
             narrowed: OnceLock::new(),
+            repeats: AtomicBool::new(false),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -2260,6 +2324,7 @@ process.exit(1);
             jobs: 1,
             budget: Budget::default(),
             narrowed: OnceLock::new(),
+            repeats: AtomicBool::new(false),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2411,6 +2476,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             jobs: 1,
             budget: Budget::default(),
             narrowed: OnceLock::new(),
+            repeats: AtomicBool::new(false),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,

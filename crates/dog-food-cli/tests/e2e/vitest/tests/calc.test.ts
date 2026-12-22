@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { add, count, firstPage, isAdult } from "../src/calc";
+import { describe, expect, it, vi } from "vitest";
+import { add, count, firstPage, isAdult, notify } from "../src/calc";
 
 describe("calc", () => {
   it("adds", () => {
@@ -17,5 +17,12 @@ describe("calc", () => {
 
   it("counts steps", () => {
     expect(count(4, 2)).toBe(2);
+  });
+
+  const send = vi.fn();
+  it("sends the double, once", () => {
+    notify(send, 4);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(8);
   });
 });

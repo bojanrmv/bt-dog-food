@@ -30,3 +30,10 @@ export function count(distance: number, step: number): number {
   }
   return steps;
 }
+
+/** Its test shares a spy between its runs, so it passes once per load. */
+export function notify(send: (value: number) => void, value: number): void {
+  if (value > 0) {
+    send(value * 2);
+  }
+}
