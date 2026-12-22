@@ -108,4 +108,27 @@ fn mutation_runs_on_a_vitest_package() {
     assert_eq!(outcome(&tested, "notify", 36, "> -> >="), "survived");
     assert_eq!(tested["tally"], again["tally"], "{tested}");
     assert!(runs(&tested) < runs(&again), "{tested}");
+
+    // Survivors are confirmed side by side: far fewer runs than survivors.
+    let (source, test) = (root.join("src/weak.ts"), root.join("tests/weak.test.ts"));
+    let code = "export const quote = (amount: number, items: number): number =>\n  \
+        (amount * 3) / 100 + items * 2 - amount / 200 + 4 - items / 7;\n";
+    let text = "import { expect, it } from \"vitest\";\n\
+        import { quote } from \"../src/weak\";\n\
+        it(\"is a number\", () => expect(quote(100, 1)).toBeTypeOf(\"number\"));\n";
+    std::fs::write(&source, code).unwrap();
+    std::fs::write(&test, text).unwrap();
+    let (_, weak) = run(root, &["--min-complexity", "1"]);
+    std::fs::remove_file(&source).unwrap();
+    std::fs::remove_file(&test).unwrap();
+    let functions = weak["functions"].as_array().unwrap().iter();
+    let outcomes: Vec<&str> = functions
+        .filter(|f| f["file"] == "src/weak.ts")
+        .flat_map(|f| f["mutants"].as_array().unwrap())
+        .filter_map(|m| m["outcome"].as_str())
+        .collect();
+    let survived = outcomes.iter().filter(|o| **o == "survived").count();
+    assert!(survived >= 7, "{weak}");
+    assert!(!outcomes.contains(&"killed"), "the test checks nothing");
+    assert!(runs(&weak) < survived as u64, "{weak}");
 }

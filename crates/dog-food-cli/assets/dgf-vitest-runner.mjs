@@ -10,7 +10,13 @@
 // what an earlier attempt left behind, so it counts only when the test passes
 // again with no mutant on. When it does not, the test leaks: it stops there, and
 // dgf gives its other mutants a run each.
-import { appendFileSync, readFileSync } from 'node:fs';
+//
+// With DGF_ALONE it runs mutants alone, many in one run: "file<TAB>id" lines,
+// one for each load of a test file, which takes the first line nobody took (a
+// folder in DGF_ALONE_TAKEN) and has that mutant on from the start.
+// DGF_ALONE_SAID: "pass" or "fail", the mutant and the test, and "end", the
+// mutant and the file when the load came to its end.
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import * as vitest from 'vitest';
 
 const olderVitest = 'vitest/runners';
@@ -23,7 +29,7 @@ const limits = (globalThis.__dgfLimits ??= new Map());
 const killed = new Set();
 
 const queues = new Map();
-for (const line of readFileSync(control.DGF_ATTEMPTS, 'utf8').split('\n')) {
+for (const line of (control.DGF_ATTEMPTS ? readFileSync(control.DGF_ATTEMPTS, 'utf8') : '').split('\n')) {
   const tab = line.lastIndexOf('\t');
   if (tab < 1) continue;
   const [id, limit] = line.slice(tab + 1).split(':').map(Number);
@@ -112,7 +118,7 @@ class Attempts {
   }
 }
 
-export default class extends Base {
+class Repeating extends Base {
   onBeforeRunTask(test) {
     const queue = queues.get(nameOf(test));
     if (queue) {
@@ -138,3 +144,48 @@ export default class extends Base {
     return super.onAfterRunTask?.(test);
   }
 }
+
+const slashes = (path) => path.split(String.fromCharCode(92)).join('/').toLowerCase();
+
+// The line of the plan this load of `path` takes: the file and the mutant.
+function take(path) {
+  const lines = readFileSync(control.DGF_ALONE, 'utf8').split('\n');
+  for (const [index, line] of lines.entries()) {
+    const [file, id] = line.split('\t');
+    if (!id || !slashes(path).endsWith(`/${slashes(file)}`)) continue;
+    try {
+      mkdirSync(`${control.DGF_ALONE_TAKEN}/${index}`);
+      return { file, id: Number(id) };
+    } catch {
+      // Another load took it.
+    }
+  }
+  return undefined;
+}
+
+class Alone extends Base {
+  // The first thing that happens to a test file, before its imports.
+  onCollectStart(file) {
+    // Not a process of its own: what ran before could hide the mutant.
+    if (globalThis.__dgfAlone === undefined) this.load = take(file.filepath);
+    globalThis.__dgfAlone = this.load?.id ?? -1;
+    return super.onCollectStart?.(file);
+  }
+
+  say(what, name) {
+    if (this.load) appendFileSync(control.DGF_ALONE_SAID, `${what}\t${this.load.id}\t${name}\n`);
+  }
+
+  async onAfterRunTask(test) {
+    await super.onAfterRunTask?.(test);
+    const { state } = test.result ?? {};
+    if (state === 'pass' || state === 'fail') this.say(state, nameOf(test));
+  }
+
+  async onAfterRunFiles(files) {
+    await super.onAfterRunFiles?.(files);
+    if (this.load && files.every((file) => file.result?.state === 'pass')) this.say('end', this.load.file);
+  }
+}
+
+export default control.DGF_ALONE ? Alone : Repeating;

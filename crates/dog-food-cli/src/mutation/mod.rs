@@ -27,6 +27,7 @@ pub mod priority;
 pub mod projects;
 mod sandbox;
 mod scope;
+mod together;
 mod types;
 mod warm;
 mod worker;
@@ -712,6 +713,24 @@ pub trait Engine: Sync {
     /// ([`attempts`]).
     fn repeats_tests(&self) -> bool {
         false
+    }
+
+    /// Whether one run can hold several mutants' runs alone, each in a process
+    /// of its own ([`Engine::confirm`]).
+    fn confirms_together(&self) -> bool {
+        false
+    }
+
+    /// Runs `mutants` in one run, each alone in processes of its own; the ones
+    /// all of whose tests passed. The others need a run alone to tell.
+    fn confirm(
+        &self,
+        _mutants: &[usize],
+        _reach: &Reach,
+        _limit: Duration,
+        _tag: &str,
+    ) -> Result<Vec<usize>, String> {
+        Ok(Vec::new())
     }
     /// Why the run tagged `tag` ended without reporting its tests, from its
     /// output.
@@ -1822,18 +1841,20 @@ fn test_mutants(
     record_reach(&reached, reach, result);
     let mut killers = HashMap::new();
     let Packed {
-        solo,
+        mut solo,
         mut fresh,
+        survivors,
         tried,
     } = if options.no_mix {
         Packed {
             solo: reached.clone(),
-            fresh: BTreeSet::new(),
-            tried: HashMap::new(),
+            ..Packed::default()
         }
     } else {
         packed(engine, &reached, reach, options, result, &mut killers)?
     };
+    let confirmed = together::confirm(engine, &survivors, reach, options, result)?;
+    solo.retain(|id| !confirmed.contains(id));
     fresh.extend(solo.iter().filter(|id| engine.keeps_state(**id)));
     let runner = Runner::new(engine, reach, options)?;
     // Solo runs in warm processes first; what they cannot be trusted on
@@ -1918,11 +1939,13 @@ fn note_partial(
 }
 
 /// What the packs left: the mutants for solo runs (each once), those of
-/// them that need a fresh process, and per mutant the tests that ran and
-/// passed.
+/// them that need a fresh process, those that only have to be confirmed as
+/// survivors, and per mutant the tests that ran and passed.
+#[derive(Default)]
 struct Packed {
     solo: Vec<usize>,
     fresh: BTreeSet<usize>,
+    survivors: Vec<usize>,
     tried: HashMap<usize, BTreeSet<String>>,
 }
 
@@ -1969,6 +1992,7 @@ fn packed(
     let mut tried: HashMap<usize, BTreeSet<String>> = HashMap::new();
     let mut cut: HashMap<usize, u32> = HashMap::new();
     let mut single = BTreeSet::new();
+    let mut survivors = Vec::new();
     let mut open = reached.to_vec();
     let mut count = 1;
     progress(&format!(
@@ -1979,7 +2003,7 @@ fn packed(
     while !open.is_empty() {
         let (next, round, done) = next_round(&open, reach, &tried, count);
         // No untried test left, and every tried one passed: a survivor.
-        settle_survivors(engine, done, &mut solo, result);
+        survivors.extend(settle_survivors(engine, done, result));
         if round.is_empty() {
             break;
         }
@@ -2008,28 +2032,24 @@ fn packed(
         }
         count *= 2;
     }
+    solo.extend(survivors.iter().copied());
     Ok(Packed {
         solo: solo.into_iter().collect(),
         fresh,
+        survivors,
         tried,
     })
 }
 
 /// Mutants with no untried test left, all of whose tried tests passed: survivors,
-/// or, for a runner or a mutant that needs it, run alone first.
-fn settle_survivors(
-    engine: &dyn Engine,
-    done: Vec<usize>,
-    solo: &mut BTreeSet<usize>,
-    result: &mut RunResult,
-) {
-    for id in done {
-        if engine.confirms_survivors() || engine.keeps_state(id) {
-            solo.insert(id);
-        } else {
-            result.outcomes.insert(id, Outcome::Survived);
-        }
-    }
+/// or, for a runner or a mutant that needs it, run alone first. Returns those.
+fn settle_survivors(engine: &dyn Engine, done: Vec<usize>, result: &mut RunResult) -> Vec<usize> {
+    let (confirm, survived): (Vec<usize>, Vec<usize>) = done
+        .into_iter()
+        .partition(|id| engine.confirms_survivors() || engine.keeps_state(*id));
+    let survived = survived.into_iter().map(|id| (id, Outcome::Survived));
+    result.outcomes.extend(survived);
+    confirm
 }
 
 /// How often a mutant whose pack was cut short goes on in the next round, with

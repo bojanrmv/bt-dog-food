@@ -17,6 +17,7 @@ use serde::Deserialize;
 use super::attempts::Attempts;
 use super::exec::{self, error_location, fresh_folder, lines_of, write_plan, Located};
 use super::sandbox::FileMutants;
+use super::together::{self, Loads};
 use super::types::{self, TypeCheck};
 use super::warm::{self, Started, Warm, WarmRun};
 use super::{
@@ -70,9 +71,15 @@ pub struct NodeTests {
     narrowed: OnceLock<Narrowed>,
     /// Vitest: the runner kept alive tries many mutants per test in one run.
     repeats: AtomicBool,
+    /// Whether one run can load a test file several times, each in a process
+    /// of its own.
+    copies: AtomicBool,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
 }
+
+/// What a run says it needs dgf's own Vitest runner for.
+const OWN_RUNNER: [&str; 2] = ["DGF_ATTEMPTS", "DGF_ALONE"];
 
 /// The test files a run narrowed to the mutated files takes.
 #[derive(Debug, PartialEq, Eq)]
@@ -185,6 +192,7 @@ impl NodeTests {
             budget,
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            copies: AtomicBool::new(false),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -381,7 +389,7 @@ impl NodeTests {
             free: &Cell::default(),
             files: &[],
             env: &[],
-            attempts: false,
+            own: false,
             report: &report,
             log: &log,
             folder: &folder,
@@ -426,7 +434,8 @@ impl NodeTests {
                     started.elapsed().as_secs_f64()
                 );
                 if index == 0 {
-                    self.repeats.store(warm.repeats, Ordering::Relaxed);
+                    self.repeats.store(warm.can.repeat, Ordering::Relaxed);
+                    self.copies.store(warm.can.copy, Ordering::Relaxed);
                 }
                 *slot = Slot::Running(warm);
                 WarmStart::Ran(status)
@@ -517,7 +526,7 @@ impl NodeTests {
                     free: &free,
                     files: &files,
                     env,
-                    attempts: env.iter().any(|(name, _)| *name == "DGF_ATTEMPTS"),
+                    own: env.iter().any(|(name, _)| OWN_RUNNER.contains(name)),
                     report: &report,
                     log: &log,
                     folder,
@@ -1210,6 +1219,46 @@ impl Engine for NodeTests {
         true
     }
 
+    fn confirms_together(&self) -> bool {
+        self.repeats_tests() && self.copies.load(Ordering::Relaxed)
+    }
+
+    fn confirm(
+        &self,
+        mutants: &[usize],
+        reach: &Reach,
+        limit: Duration,
+        tag: &str,
+    ) -> Result<Vec<usize>, String> {
+        let folder = fresh_folder(&self.sandbox, tag)?;
+        let files: HashMap<usize, Vec<String>> = mutants
+            .iter()
+            .map(|id| (*id, self.files_for(&reach.by_mutant[id], reach)))
+            .collect();
+        let loads = together::plan(mutants, &files);
+        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        // Each load takes a line of the plan, by making its folder in `taken`.
+        let lines: String = loads
+            .iter()
+            .map(|(file, id)| format!("{file}\t{id}\n"))
+            .collect();
+        std::fs::create_dir_all(path("taken"))
+            .and_then(|()| std::fs::write(path("alone.txt"), lines))
+            .map_err(|err| err.to_string())?;
+        let env = [
+            ("DGF_ALONE", path("alone.txt")),
+            ("DGF_ALONE_TAKEN", path("taken")),
+            ("DGF_ALONE_SAID", path("said.txt")),
+        ];
+        let copies: Vec<String> = loads.into_iter().map(|(file, _)| file).collect();
+        self.run(&copies, &env, limit, &folder)?;
+        let said = std::fs::read_to_string(path("said.txt")).unwrap_or_default();
+        let said = Loads::read(&said);
+        let survived =
+            |id: &usize| said.survived(*id, &reach.by_mutant[id], &files[id], &reach.failing);
+        Ok(mutants.iter().copied().filter(survived).collect())
+    }
+
     /// Vitest and Jest strip types without checking them, but Angular's
     /// builder type-checks, and a mutant can break narrowing (`typeof a ===
     /// "number" && ...` turned into `||`): tsc finds those first.
@@ -1880,6 +1929,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            copies: AtomicBool::new(false),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Vitest,
@@ -1937,6 +1987,7 @@ process.exit(1);
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            copies: AtomicBool::new(false),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Jest,
@@ -2295,6 +2346,7 @@ process.exit(1);
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            copies: AtomicBool::new(false),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -2325,6 +2377,7 @@ process.exit(1);
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            copies: AtomicBool::new(false),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2477,6 +2530,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            copies: AtomicBool::new(false),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,

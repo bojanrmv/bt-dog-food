@@ -1,7 +1,7 @@
 
 
 // Added by dog-food (dgf mutate --run) in the mutation sandbox only.
-// DGF_MUTANT: one active mutant · DGF_PLAN: "test<TAB>id:limit" lines · DGF_ACTIVATED: file for the ones that took effect · DGF_REACH: folder for reach records · DGF_CONTROL: file with these, per run
+// DGF_MUTANT: one active mutant · DGF_ALONE: one per process · DGF_PLAN: "test<TAB>id:limit" lines · DGF_ACTIVATED: file for the ones that took effect · DGF_REACH: folder for reach records · DGF_CONTROL: file with these, per run
 function __dgfIs(id) {
   const g = globalThis;
   const s = g.__dgfState || (g.__dgfState = __dgfLoad(g));
@@ -73,6 +73,8 @@ function __dgfLoad(g) {
   }
   const reach = env.DGF_REACH && fs ? env.DGF_REACH + "/reach-" + Math.random().toString(36).slice(2) + ".txt" : undefined;
   const hits = reach && reach.replace(/reach-([^/]*)$/, "hits-$1");
-  const active = env.DGF_MUTANT === undefined ? -1 : Number(env.DGF_MUTANT);
+  // dog-food's own runner has given this process its mutant.
+  const own = env.DGF_ALONE ? g.__dgfAlone : env.DGF_MUTANT;
+  const active = own === undefined ? -1 : Number(own);
   return { active, plan, limits, reach, hits, seen: new Map(), on: new Set(), activated: env.DGF_ACTIVATED, fs };
 }
