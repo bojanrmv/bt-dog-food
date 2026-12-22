@@ -11,6 +11,11 @@
 //                                 then run the failed tests again with no mutant (the kill check), unless
 //                                 "nocheck": a test that fails again was failed by state the process
 //                                 carries, not by its mutant
+//                                 A test may have several lines (xUnit v2): its mutants then take turns in one
+//                                 run, with the same class and collection fixtures. Instead of results, dgf
+//                                 hears "try", then "pass" or "fail" with the test and the mutant, or "leak"
+//                                 with the test when it fails without the mutant too and stops taking turns;
+//                                 "unsure" comes last, for one that only a new process can judge
 //   tests<TAB>file[<TAB>folder]   file holding a VSTest test filter (empty: every test): run the matching
 //                                 tests; with a folder, record which mutants each test reaches there
 //   list<TAB>file                 the tests a filter keeps, as results; none when that is not sure
@@ -115,31 +120,41 @@ namespace DogFood.Worker
         /// passed again right after it failed (see `Checked`) needs no more.
         internal static void RunPlan(string[] lines, bool check, Suite suite, Recorder recorder)
         {
-            var plan = new Dictionary<string, int>();
-            var limits = new Dictionary<string, int>();
-            foreach (var row in lines)
-            {
-                ReadRow(row, plan, limits);
-            }
+            var attempts = lines.Select(Attempt.Read).Where(a => a != null).GroupBy(a => a.Test).ToDictionary(g => g.Key, g => g.ToList());
             var activated = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
-            recorder.Plan = plan;
+            var limits = new Dictionary<string, int>();
+            recorder.Plan = new Dictionary<string, int>();
+            recorder.Limits = limits;
+            attempts.Values.Select(a => a[0]).ToList().ForEach(recorder.Turn);
             recorder.PlanActivated = activated;
-            recorder.Checks = check;
+            recorder.Repeats = attempts.Values.Any(a => a.Count > 1) ? attempts : null;
+            recorder.Checks = check || recorder.Repeats != null;
             try
             {
-                Switches.Plan(plan, activated);
+                Switches.Plan(recorder.Plan, attempts.Values.SelectMany(a => a).Select(a => a.Mutant), activated);
                 Switches.Limit(limits, recorder.Tell);
-                suite.Run(plan.Keys, recorder);
+                suite.Run(attempts.Keys, recorder);
             }
             finally
             {
                 recorder.End();
-                Switches.Plan(null, null);
+                Switches.Plan(null, null, null);
                 Switches.Limit(null, null);
                 recorder.Close();
                 recorder.Tell = null;
             }
             recorder.Activated.AddRange(activated.Keys);
+            Settle(check, suite, recorder);
+        }
+
+        /// The kill check with new fixtures, where one is needed.
+        private static void Settle(bool check, Suite suite, Recorder recorder)
+        {
+            if (recorder.Repeats != null)
+            {
+                SettleLeaks(check, suite, recorder);
+                return;
+            }
             var failed = recorder.Results.Where(r => !r.Passed && !recorder.Confirmed.Contains(r.Name)).Select(r => r.Name).ToList();
             if (check && FailWithoutMutants(failed, suite))
             {
@@ -147,21 +162,19 @@ namespace DogFood.Worker
             }
         }
 
-        /// Takes in one line of a plan: "test<TAB>mutant id:limit".
-        private static void ReadRow(string row, Dictionary<string, int> plan, Dictionary<string, int> limits)
+        /// The kill check with new fixtures, for the tests that failed without a mutant in those they had.
+        /// Only a test's first mutant can be judged by it: a later one had fixtures that others used.
+        private static void SettleLeaks(bool check, Suite suite, Recorder recorder)
         {
-            var tab = row.LastIndexOf('\t');
-            var numbers = row.Substring(tab + 1).Split(':');
-            int id;
-            int limit;
-            if (tab <= 0 || !int.TryParse(numbers[0], out id))
+            var leaks = recorder.Leaks;
+            var polluted = check && FailWithoutMutants(leaks.Select(a => a.Test).ToList(), suite);
+            foreach (var first in leaks.Where(a => a == recorder.Repeats[a.Test][0]))
             {
-                return;
+                recorder.Outcomes.Add((polluted ? "unsure\t" : "fail\t") + first);
             }
-            plan[row.Substring(0, tab)] = id;
-            if (numbers.Length > 1 && int.TryParse(numbers[1], out limit))
+            if (polluted)
             {
-                limits[row.Substring(0, tab)] = limit;
+                recorder.Polluted.AddRange(leaks.Select(a => a.Test));
             }
         }
 
@@ -437,14 +450,15 @@ namespace DogFood.Worker
         private void Reply(Recorder recorder)
         {
             // dgf has the tests a plan told it about already.
-            foreach (var result in recorder.Results.Where(r => !recorder.Told.Contains(r.Name)))
+            foreach (var result in recorder.Results.Where(r => recorder.Repeats == null && !recorder.Told.Contains(r.Name)))
             {
-                protocol.WriteLine("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File + "\t" + result.Setup);
+                protocol.WriteLine("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File + "\t" + result.Setup + "\t" + (result.Setup.HasValue ? result.Own : (long?)null));
             }
             foreach (var pair in recorder.Activated)
             {
                 protocol.WriteLine("activated\t" + pair);
             }
+            recorder.Outcomes.ForEach(protocol.WriteLine);
             foreach (var name in recorder.Polluted)
             {
                 protocol.WriteLine("polluted\t" + name);
@@ -603,7 +617,7 @@ namespace DogFood.Worker
 
         public override void Run(IEnumerable<string> names, Recorder recorder)
         {
-            var chosen = names.Where(byName.ContainsKey).SelectMany(n => byName[n]).Select(test => Checked.Of(test, recorder)).ToList();
+            var chosen = names.Where(byName.ContainsKey).SelectMany(n => Checked.Of(n, byName[n], recorder)).ToList();
             if (chosen.Count == 0)
             {
                 return;
@@ -618,42 +632,70 @@ namespace DogFood.Worker
         }
     }
 
-    /// A test that runs again, with no mutant on, as soon as it failed with one: in the same class
-    /// and collection fixtures, which can take far longer to build than the test. When it fails
+    /// A test, all its rows, that runs again with no mutant on as soon as it failed with one: in the same
+    /// class and collection fixtures, which can take far longer to build than the test. When it fails
     /// again, the fixtures may carry what the mutant did to them, and the kill check with new ones decides.
+    /// Where a plan has several mutants for the test, they take turns in those fixtures too.
     internal sealed class Checked : Xunit.Sdk.IXunitTestCase
     {
+        private readonly string name;
         private readonly Xunit.Sdk.IXunitTestCase test;
+        private readonly List<Xunit.Sdk.IXunitTestCase> rows;
         private readonly Recorder recorder;
 
-        private Checked(Xunit.Sdk.IXunitTestCase test, Recorder recorder)
+        private Checked(string name, List<Xunit.Sdk.IXunitTestCase> rows, Recorder recorder)
         {
-            this.test = test;
+            this.name = name;
+            this.rows = rows;
             this.recorder = recorder;
+            test = rows[0];
         }
 
-        public static Xunit.Abstractions.ITestCase Of(Xunit.Abstractions.ITestCase test, Recorder recorder) =>
-            recorder.Checks && test is Xunit.Sdk.IXunitTestCase known ? new Checked(known, recorder) : test;
+        public static IEnumerable<Xunit.Abstractions.ITestCase> Of(string name, List<Xunit.Abstractions.ITestCase> rows, Recorder recorder)
+        {
+            var known = rows.OfType<Xunit.Sdk.IXunitTestCase>().ToList();
+            return recorder.Checks && known.Count == rows.Count ? new[] { new Checked(name, known, recorder) } : rows;
+        }
 
         public async Task<Xunit.Sdk.RunSummary> RunAsync(Xunit.Abstractions.IMessageSink diagnostics, Xunit.Sdk.IMessageBus bus, object[] arguments, Xunit.Sdk.ExceptionAggregator errors, CancellationTokenSource stop)
         {
-            var name = XunitSuite.Name(test);
-            if (recorder.Confirmed.Contains(name))
+            var total = new Xunit.Sdk.RunSummary();
+            Func<Xunit.Sdk.IXunitTestCase, Xunit.Sdk.IMessageBus, Task<Xunit.Sdk.RunSummary>> run =
+                (row, heard) => row.RunAsync(diagnostics, heard, arguments, new Xunit.Sdk.ExceptionAggregator(errors), stop);
+            if (recorder.Repeats == null)
             {
-                // A row before this one killed the mutant.
-                return new Xunit.Sdk.RunSummary();
-            }
-            var broken = errors.HasExceptions;
-            var ran = await test.RunAsync(diagnostics, bus, arguments, errors, stop);
-            if (ran.Failed > 0 && !broken)
-            {
-                var again = await test.RunAsync(diagnostics, new Unheard(), arguments, new Xunit.Sdk.ExceptionAggregator(), stop);
-                if (again.Failed == 0)
+                if (await Try(run, bus, total) == true)
                 {
                     recorder.Confirm(name);
                 }
+                return total;
             }
-            return ran;
+            foreach (var attempt in recorder.Repeats[name])
+            {
+                recorder.Begin(attempt);
+                var killed = await Try(run, bus, total);
+                recorder.Ended(attempt, killed);
+                if (killed == null)
+                {
+                    break;
+                }
+            }
+            return total;
+        }
+
+        /// Runs the rows with the mutant that is on: whether they kill it, or null when a row fails without it too.
+        private async Task<bool?> Try(Func<Xunit.Sdk.IXunitTestCase, Xunit.Sdk.IMessageBus, Task<Xunit.Sdk.RunSummary>> run, Xunit.Sdk.IMessageBus bus, Xunit.Sdk.RunSummary total)
+        {
+            foreach (var row in rows)
+            {
+                var ran = await run(row, bus);
+                total.Aggregate(ran);
+                if (ran.Failed > 0)
+                {
+                    return (await run(row, new Unheard())).Failed == 0 ? true : (bool?)null;
+                }
+            }
+            return false;
         }
 
         public Exception InitializationException => test.InitializationException;
@@ -683,6 +725,34 @@ namespace DogFood.Worker
             {
             }
         }
+    }
+
+    /// A line of a plan, "test<TAB>mutant id:limit": a test with one mutant on.
+    internal sealed class Attempt
+    {
+        public string Test;
+        public int Mutant;
+        public int? Limit;
+
+        public static Attempt Read(string row)
+        {
+            var tab = row.LastIndexOf('\t');
+            var numbers = row.Substring(tab + 1).Split(':');
+            int id;
+            int limit;
+            if (tab <= 0 || !int.TryParse(numbers[0], out id))
+            {
+                return null;
+            }
+            return new Attempt
+            {
+                Test = row.Substring(0, tab),
+                Mutant = id,
+                Limit = numbers.Length > 1 && int.TryParse(numbers[1], out limit) ? limit : (int?)null,
+            };
+        }
+
+        public override string ToString() => Test + "\t" + Mutant;
     }
 
     internal sealed class XunitOptions : Xunit.Abstractions.ITestFrameworkDiscoveryOptions, Xunit.Abstractions.ITestFrameworkExecutionOptions
@@ -804,10 +874,11 @@ namespace DogFood.Worker
             Volatile.Write(ref Signal[0], folder == null ? 0 : 1);
         }
 
-        public static void Plan(Dictionary<string, int> plan, System.Collections.Concurrent.ConcurrentDictionary<string, bool> activated)
+        /// `mutants` are all the plan has; `plan` changes when a test's next one takes its turn.
+        public static void Plan(Dictionary<string, int> plan, IEnumerable<int> mutants, System.Collections.Concurrent.ConcurrentDictionary<string, bool> activated)
         {
             State[5] = activated;
-            State[1] = plan == null ? null : new HashSet<int>(plan.Values);
+            State[1] = plan == null ? null : new HashSet<int>(mutants);
             State[0] = plan;
         }
 
@@ -1029,6 +1100,8 @@ namespace DogFood.Worker
         /// What its test collection takes besides its tests: its fixtures and those of its classes,
         /// which every run with one of its tests builds. Null when the framework does not tell.
         public long? Setup;
+        /// The test alone, without the fixtures built for the first one of its class.
+        public long Own;
     }
 
     /// Tells the mutant switches which test runs and which mutant is on in it,
@@ -1059,6 +1132,14 @@ namespace DogFood.Worker
         /// The plan's mutant for each test, and the "test<TAB>mutant id" pairs that took effect so far.
         public Dictionary<string, int> Plan;
         public System.Collections.Concurrent.ConcurrentDictionary<string, bool> PlanActivated;
+        /// How often each test may reach its mutant.
+        public Dictionary<string, int> Limits;
+        /// Each test's mutants, in turn, when the plan has several for one; null when it has not.
+        public Dictionary<string, List<Attempt>> Repeats;
+        /// The attempts that failed with no mutant on too, in the fixtures they had.
+        public readonly List<Attempt> Leaks = new List<Attempt>();
+        /// What came of attempts, to say at the end.
+        public readonly List<string> Outcomes = new List<string>();
         /// Whether a failed test runs again at once.
         public bool Checks;
         /// Failed tests that passed again at once with no mutant on: their mutants are killed.
@@ -1093,8 +1174,8 @@ namespace DogFood.Worker
         /// knows the test was not the one that hung.
         public void Close()
         {
-            var result = Ended();
-            if (result == null)
+            var result = Finished();
+            if (result == null || Repeats != null)
             {
                 return;
             }
@@ -1107,6 +1188,42 @@ namespace DogFood.Worker
             {
                 TellResult(result);
             }
+        }
+
+        /// The attempt's mutant is its test's from now on.
+        public void Turn(Attempt attempt)
+        {
+            Plan[attempt.Test] = attempt.Mutant;
+            if (attempt.Limit.HasValue)
+            {
+                Limits[attempt.Test] = attempt.Limit.Value;
+            }
+            else
+            {
+                Limits.Remove(attempt.Test);
+            }
+        }
+
+        public void Begin(Attempt attempt)
+        {
+            Turn(attempt);
+            Tell("try\t" + attempt);
+        }
+
+        /// dgf hears at once what came of an attempt; `killed` is null when it is not the mutant's doing.
+        public void Ended(Attempt attempt, bool? killed)
+        {
+            if (PlanActivated.ContainsKey(attempt.ToString()))
+            {
+                Tell("activated\t" + attempt);
+            }
+            if (killed == null)
+            {
+                Leaks.Add(attempt);
+                Tell("leak\t" + attempt.Test);
+                return;
+            }
+            Tell((killed.Value ? "fail\t" : "pass\t") + attempt);
         }
 
         /// The failure of `test` is its mutant's: dgf gets the result at once.
@@ -1131,7 +1248,7 @@ namespace DogFood.Worker
         }
 
         /// The result of the test whose results were coming in, while dgf is told.
-        private Result Ended()
+        private Result Finished()
         {
             var name = open;
             open = null;
@@ -1171,6 +1288,7 @@ namespace DogFood.Worker
                 Results.Add(result);
             }
             result.Passed &= passed;
+            result.Own += milliseconds;
             result.Milliseconds += Math.Max(milliseconds, since.ElapsedMilliseconds);
             since.Restart();
         }

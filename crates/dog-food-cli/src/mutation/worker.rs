@@ -101,6 +101,8 @@ pub struct Row {
     /// What its test collection takes besides its tests (fixtures), when the
     /// framework tells: every run with one of its tests pays it.
     pub setup: Option<Duration>,
+    /// The test without what was set up for it, when that is known.
+    pub own: Option<Duration>,
 }
 
 /// What a worker reported for one request.
@@ -116,6 +118,9 @@ pub struct Report {
     pub polluted: BTreeSet<String>,
     /// Tests that said they started and have reported no result.
     pub running: BTreeSet<String>,
+    /// What came of each mutant, a line each, when several take turns on a
+    /// test ([`super::attempts`]).
+    pub attempts: String,
     /// Tests that failed and whose result waits for the kill check.
     pub failed: BTreeSet<String>,
 }
@@ -203,6 +208,12 @@ impl Stuck {
 impl Report {
     /// Takes in what `line` says about the request's tests.
     fn read(&mut self, line: &str) {
+        if !self.attempt(line) {
+            self.read_test(line);
+        }
+    }
+
+    fn read_test(&mut self, line: &str) {
         if let Some(pair) = line.strip_prefix("activated\t") {
             let noted = exec::Noted::read(pair);
             self.activated.extend(noted.activated);
@@ -223,23 +234,46 @@ impl Report {
     }
 }
 
+impl Report {
+    /// Takes in a line about a mutant that takes its turn on a test.
+    fn attempt(&mut self, line: &str) -> bool {
+        let Some((what, rest)) = line.split_once('\t') else {
+            return false;
+        };
+        if !matches!(what, "try" | "pass" | "fail" | "leak" | "unsure") {
+            return false;
+        }
+        let test = match what {
+            "leak" => rest,
+            _ => rest.rsplit_once('\t').map_or(rest, |(test, _)| test),
+        };
+        if what == "try" {
+            self.running.insert(test.to_string());
+        } else {
+            self.running.remove(test.trim());
+        }
+        self.attempts.push_str(line.trim_end());
+        self.attempts.push('\n');
+        true
+    }
+}
+
 /// A "result" line: test, passed or failed, milliseconds, source file, and
-/// the milliseconds its collection's fixtures take.
+/// the milliseconds its collection's fixtures take and the test alone.
 fn row(line: &str) -> Option<Row> {
     let mut parts = line.strip_prefix("result\t")?.split('\t');
     let test = parts.next()?.to_string();
     let passed = parts.next()? == "passed";
     let ms = parts.next()?.trim().parse().unwrap_or(0);
     let file = parts.next().unwrap_or("").trim().to_string();
+    let mut more = || Some(Duration::from_millis(parts.next()?.trim().parse().ok()?));
     Some(Row {
         test,
         passed,
         time: Duration::from_millis(ms),
         file,
-        setup: parts
-            .next()
-            .and_then(|p| p.trim().parse().ok())
-            .map(Duration::from_millis),
+        setup: more(),
+        own: more(),
     })
 }
 
@@ -858,11 +892,13 @@ mod tests {
                 time: Duration::from_millis(12),
                 file: "C:/t/ATests.cs".into(),
                 setup: None,
+                own: None,
             })
         );
         assert_eq!(row("result\tA.B.d\tpassed\t3\t").unwrap().file, "");
-        let with_fixtures = row("result\tA.B.d\tpassed\t3\t\t400").unwrap();
+        let with_fixtures = row("result\tA.B.d\tpassed\t403\t\t400\t3").unwrap();
         assert_eq!(with_fixtures.setup, Some(Duration::from_millis(400)));
+        assert_eq!(with_fixtures.own, Some(Duration::from_millis(3)));
         assert_eq!(row("result\tA.B.d\tpassed\t3\t\t").unwrap().setup, None);
         assert!(row("done").is_none());
         assert!(row("ready\t4").is_none());

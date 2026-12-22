@@ -351,6 +351,9 @@ pub struct Reach {
     pub whole_homes: bool,
 }
 
+/// Mutants share a lifetime of a test's fixtures when these take at least this long.
+const SLOW_FIXTURES: Duration = Duration::from_millis(100);
+
 impl Reach {
     /// What the fixtures of `tests` take, where the test framework tells. The
     /// tests of a collection share theirs, and have the same time for it.
@@ -364,6 +367,13 @@ impl Reach {
         });
         let each: BTreeSet<(Option<&String>, Duration)> = fixtures.collect();
         each.into_iter().map(|(_, again)| again).sum()
+    }
+
+    /// Where some tests have fixtures that take long to build: the others.
+    fn without_slow_fixtures(&self) -> Option<BTreeSet<String>> {
+        let slow = |test: &&String| self.again.get(*test).is_some_and(|a| *a >= SLOW_FIXTURES);
+        let others: BTreeSet<String> = self.times.keys().filter(|t| !slow(t)).cloned().collect();
+        (others.len() < self.times.len()).then_some(others)
     }
 
     /// What every test of `homes` took together without mutants, where each
@@ -552,6 +562,10 @@ impl TestResults {
             (Some(known), Some(more)) => known.extend(more),
             (known, more) => *known = more,
         }
+        match (&mut self.attempts, later.attempts) {
+            (Some(known), Some(more)) => known.extend(more),
+            (known, more) => *known = more,
+        }
         self.running = later.running;
         self.checking = later.checking;
     }
@@ -588,10 +602,13 @@ impl TestResults {
     }
 
     /// Whether the failure of `test` with mutant `id` on was not the mutant's:
-    /// where tests repeat, when the mutant never took effect.
+    /// where tests repeat, when the mutant never took effect, or the test
+    /// fails without it in a run of its own.
     fn polluted(&self, test: &str, id: usize) -> bool {
         match &self.attempts {
-            Some(_) => !self.activated(test, id),
+            Some(attempts) => {
+                !self.activated(test, id) || attempts.unsure.contains(&(test.to_string(), id))
+            }
             None => self.polluted.contains(test),
         }
     }
@@ -762,6 +779,12 @@ pub trait Engine: Sync {
     /// ([`attempts`]).
     fn repeats_tests(&self) -> bool {
         false
+    }
+
+    /// Where the first test of several mutants can try them in one lifetime of
+    /// its fixtures, which take long to build: the tests that cannot.
+    fn shares_fixtures(&self, _reach: &Reach) -> Option<BTreeSet<String>> {
+        None
     }
 
     /// How many test runs do their work at once, of the `jobs` there may be.
@@ -2118,12 +2141,14 @@ const ONE_MORE_PACK: Duration = Duration::from_millis(500);
 /// has: the cheapest,
 /// where a test costs its time plus one more run for every mutant it already
 /// carries (each one needs a pack of its own). The test that killed the mutant
-/// in an earlier run goes before them.
+/// in an earlier run goes before them. Where mutants share a test's fixtures,
+/// `alone` names the tests that cannot: the others only cost their time again.
 fn next_tests(
     mutants: &[usize],
     reach: &Reach,
     tried: &HashMap<usize, BTreeSet<String>>,
     count: usize,
+    alone: Option<&BTreeSet<String>>,
 ) -> HashMap<usize, BTreeSet<String>> {
     let none = BTreeSet::new();
     let untried = |id: &usize| -> Vec<&String> {
@@ -2143,14 +2168,19 @@ fn next_tests(
     for (id, mut tests) in order {
         tests.sort_by_key(|t| {
             let time = reach.times.get(*t).copied().unwrap_or_default();
-            let alone = if reach.queuing.contains(*t) {
+            let shared = alone.is_some_and(|alone| !alone.contains(*t));
+            let queues = if reach.queuing.contains(*t) {
                 NEEDS_A_PACK
             } else {
                 Duration::ZERO
             };
-            let again = reach.again.get(*t).copied().unwrap_or(ONE_MORE_PACK);
+            let again = match reach.again.get(*t) {
+                _ if shared => attempts::one_more(t, reach),
+                Some(again) => *again,
+                None => ONE_MORE_PACK,
+            };
             let more = again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0);
-            (reach.first.get(&id) != Some(*t), time + alone + more)
+            (reach.first.get(&id) != Some(*t), time + queues + more)
         });
         tests.truncate(count.max(tried.get(&id).map_or(0, BTreeSet::len) + 1));
         for test in &tests {
@@ -2925,6 +2955,9 @@ mod tests {
         fn keeps_state(&self, mutant: usize) -> bool {
             self.stateful.contains(&mutant)
         }
+        fn shares_fixtures(&self, reach: &Reach) -> Option<BTreeSet<String>> {
+            reach.without_slow_fixtures()
+        }
         fn test_projects(&self) -> Vec<String> {
             Vec::new()
         }
@@ -3126,6 +3159,74 @@ mod tests {
         assert_eq!(fake.calls(), ["p0 A", "p0 A", "p0 C,D"]);
     }
 
+    /// What ran for mutants 1 to 3, which test `A` with its slow fixture
+    /// reaches (3 has test `B` too), when `turns` came of their turns on `A`;
+    /// alone with a mutant, every test passes.
+    fn calls_with_a_slow_fixture(turns: &'static str) -> (Vec<String>, HashMap<usize, Outcome>) {
+        let fake = Fake {
+            pack: Box::new(move |pack| {
+                let tests: Vec<&str> = pack.plan.iter().map(|(t, _)| t.as_str()).collect();
+                Ok(Some(match pack.used["A"] {
+                    1 => passed(&tests),
+                    _ => TestResults {
+                        attempts: Some(attempts::Attempts::read(turns)),
+                        timed_out: true,
+                        ..TestResults::default()
+                    },
+                }))
+            }),
+            solo: Box::new(|_| Ok((TestRun::Passed, passed(&["A", "B"])))),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let mut reach = timed_reach(&[(1, &["A"]), (2, &["A"]), (3, &["A", "B"])]);
+        reach.again.insert("A".into(), Duration::from_secs(1));
+        reach.times.insert("A".into(), Duration::ZERO);
+        let (mut result, mut killers) = (RunResult::default(), HashMap::new());
+        let options = options(std::path::Path::new("."));
+        packed(
+            &fake,
+            &[1, 2, 3],
+            &reach,
+            &options,
+            &mut result,
+            &mut killers,
+        )
+        .unwrap();
+        (fake.calls(), result.outcomes)
+    }
+
+    #[test]
+    fn mutants_take_turns_in_a_slow_fixture_and_a_pass_there_does_not_count() {
+        let (calls, outcomes) = calls_with_a_slow_fixture("fail\tA\t1\nfail\tA\t2\npass\tA\t3\n");
+        // 3 has A once more, in fixtures no other mutant used, and B with it.
+        assert_eq!(calls, ["p0 A,A,A", "p0 A,B"]);
+        assert_eq!(outcomes[&1], Outcome::Killed);
+        assert_eq!(outcomes[&3], Outcome::Survived);
+    }
+
+    #[test]
+    fn a_test_that_cannot_repeat_in_its_fixture_has_a_mutant_per_run() {
+        let (calls, outcomes) = calls_with_a_slow_fixture("try\tA\t1\nleak\tA\nfail\tA\t1\n");
+        assert_eq!(calls[0], "p0 A,A,A");
+        assert!(
+            calls[1..].iter().all(|c| c.matches('A').count() == 1),
+            "{calls:?}"
+        );
+        assert_eq!(outcomes[&1], Outcome::Killed);
+        assert_eq!(outcomes[&2], Outcome::Survived);
+        assert_eq!(outcomes[&3], Outcome::Survived);
+    }
+
+    #[test]
+    fn a_failure_in_a_spoilt_process_needs_a_new_one() {
+        let (calls, _) = calls_with_a_slow_fixture("try\tA\t1\nleak\tA\nunsure\tA\t1\n");
+        assert!(
+            calls.contains(&"s1-fresh mutant 1 fresh".to_string()),
+            "{calls:?}"
+        );
+    }
+
     #[test]
     fn a_mutant_survives_only_once_every_test_that_reaches_it_passed() {
         let fake = Fake {
@@ -3220,7 +3321,7 @@ mod tests {
             .times
             .insert("Slow".into(), Duration::from_millis(200));
         let on_quick = |reach: &Reach| {
-            let first = next_tests(&[0, 1, 2], reach, &HashMap::new(), 1);
+            let first = next_tests(&[0, 1, 2], reach, &HashMap::new(), 1, None);
             let tests = first.values();
             tests.filter(|tests| tests.contains("Quick")).count()
         };
@@ -3243,7 +3344,7 @@ mod tests {
         reach.first.insert(2, "slow".into());
         // A test that is gone changes nothing.
         reach.first.insert(1, "removed".into());
-        let next = next_tests(&[1, 2], &reach, &HashMap::new(), 1);
+        let next = next_tests(&[1, 2], &reach, &HashMap::new(), 1, None);
         assert_eq!(next[&1], set(&["quick"]));
         assert_eq!(next[&2], set(&["slow"]));
     }
@@ -3290,10 +3391,10 @@ mod tests {
         both.times.insert("q".to_string(), Duration::from_millis(1));
         both.times
             .insert("a".to_string(), Duration::from_millis(50));
-        let first = next_tests(&[0], &both, &HashMap::new(), 1);
+        let first = next_tests(&[0], &both, &HashMap::new(), 1, None);
         assert!(first[&0].contains("q"), "the quickest, normally");
         both.queuing.insert("q".to_string());
-        let first = next_tests(&[0], &both, &HashMap::new(), 1);
+        let first = next_tests(&[0], &both, &HashMap::new(), 1, None);
         assert!(first[&0].contains("a"));
     }
 
@@ -3441,7 +3542,7 @@ mod tests {
         reach
             .times
             .insert("Other".into(), Duration::from_millis(20));
-        let first = next_tests(&[0, 1, 2, 3], &reach, &HashMap::new(), 1);
+        let first = next_tests(&[0, 1, 2, 3], &reach, &HashMap::new(), 1, None);
         let one = |id: usize| first[&id].iter().next().unwrap().clone();
         // Mutant 2 has only Fast; 0 and 1 share Fast too (half a second per
         // mutant is far less than the slow test); 3 takes Other.
@@ -3451,15 +3552,15 @@ mod tests {
         assert_eq!(one(3), "Other");
         // What the survivors get next: only tests they have not tried.
         let tried = first.clone();
-        let rest = next_tests(&[0, 2, 3], &reach, &tried, 2);
+        let rest = next_tests(&[0, 2, 3], &reach, &tried, 2, None);
         assert_eq!(rest[&0], BTreeSet::from(["Slow".to_string()]));
         assert!(!rest.contains_key(&2), "nothing left for 2");
         assert_eq!(rest[&3], BTreeSet::from(["Slow".to_string()]));
         // Two at once, cheapest first.
-        let both = next_tests(&[3], &reach, &HashMap::new(), 2);
+        let both = next_tests(&[3], &reach, &HashMap::new(), 2, None);
         assert_eq!(both[&3].len(), 2);
         assert_eq!(
-            next_tests(&[3], &reach, &HashMap::new(), 1)[&3],
+            next_tests(&[3], &reach, &HashMap::new(), 1, None)[&3],
             BTreeSet::from(["Other".to_string()])
         );
     }
