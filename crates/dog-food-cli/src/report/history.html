@@ -112,10 +112,13 @@ const REPORT = /*DGF_DATA*/null;
     const tone = d === 0 || upIsBad == null ? "flat" : (d > 0) === upIsBad ? "up" : "down";
     return `<span class="d ${tone}">${signed(d)} since first</span>`;
   };
+  /* The highest score may be an ignored function's: it only counts when some function is above that limit. */
+  const above = ["fail", "warn"].find(status => N.maxComplexity > (N.limits[status] ?? Infinity));
+  const topStatus = above && N[above] ? above : "";
   kpiStrip([
     [N.functions.toLocaleString(), change(N.functions, F.functions, null), "functions"],
     [N.maxComplexity, change(N.maxComplexity, F.maxComplexity, true), "highest score",
-      N.maxComplexity > (N.limits.fail ?? Infinity) ? "fail" : N.maxComplexity > (N.limits.warn ?? Infinity) ? "warn" : ""],
+      topStatus],
     [N.medianComplexity, change(N.medianComplexity, F.medianComplexity, true), "median score"],
     [N.warn, change(N.warn, F.warn, true), "above warn", N.warn ? "warn" : ""],
     [N.fail, change(N.fail, F.fail, true), "above fail", N.fail ? "fail" : ""],

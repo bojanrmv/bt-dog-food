@@ -332,10 +332,11 @@ fn difference_lines(class: &CloneClass) -> Vec<String> {
 /// A self-contained page: where the copies are, file by file, and a card
 /// per group with its template, holes and how to unite it.
 pub fn html(report: &Report) -> String {
-    // The data goes inside a <script>: nothing in it may close the tag.
+    // The data goes inside a <script>: nothing in it may close the tag, or
+    // keep it open (`<!--<script>`).
     let data = serde_json::to_string(report)
         .expect("the report serializes")
-        .replace("</", "<\\/")
+        .replace('<', "\\u003c")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
     include_str!("report.html").replace("/*DATA*/", &data)

@@ -145,10 +145,12 @@ const REPORT = /*DGF_DATA*/null;
     `\n${f.file}:${f.startLine}`;
 
   /* Header */
+  /* A path can have limits of its own: the number is named only when it is the one that was passed. */
+  const limitOf = (status, limit) => fns.every(f => f.status !== status || f.complexity > (limit ?? Infinity)) ? ` of ${limit}` : "";
   const state = S.fail > 0 ? "fail" : S.warn > 0 ? "warn" : "pass";
   const verdict = {
-    fail: ["!", "Failed", `${plural(S.fail, "function")} above the fail limit of ${FAIL}`],
-    warn: ["~", "Passed with warnings", `${plural(S.warn, "function")} above the warn limit of ${WARN}`],
+    fail: ["!", "Failed", `${plural(S.fail, "function")} above the fail limit${limitOf("fail", FAIL)}`],
+    warn: ["~", "Passed with warnings", `${plural(S.warn, "function")} above the warn limit${limitOf("warn", WARN)}`],
     pass: ["✓", "Passed", "every function is within the limits"],
   }[state];
   $("verdict").className = `verdict ${state}`;
@@ -167,9 +169,11 @@ const REPORT = /*DGF_DATA*/null;
   /* Numbers */
   const scores = fns.map(f => f.complexity).sort((a, b) => a - b);
   const median = scores.length ? scores[Math.floor((scores.length - 1) / 2)] : 0;
+  const atTop = fns.filter(f => f.complexity === S.maxComplexity).map(f => f.status);
+  const topStatus = ["fail", "warn"].find(status => atTop.includes(status)) || "ok";
   const kpis = [
     [S.functions.toLocaleString(), "", "functions"],
-    [S.maxComplexity, FAIL != null ? `/ ${FAIL}` : "", "highest score", statusOf(S.maxComplexity)],
+    [S.maxComplexity, FAIL != null && topStatus === statusOf(S.maxComplexity) ? `/ ${FAIL}` : "", "highest score", topStatus],
     [median, "", "median score"],
     [S.maxCognitive, "", "highest cognitive"],
     [S.warn, "", "above warn", S.warn ? "warn" : ""],
@@ -355,7 +359,8 @@ const REPORT = /*DGF_DATA*/null;
         ${HAS_COVERAGE ? `<td class="num">${percent(f.coverage)}</td><td class="num">${f.crap == null ? "–" : f.crap.toFixed(1)}</td>` : ""}
         ${HAS_MUTATION ? `<td class="num">${f.mutation == null ? "–" : Math.round(f.mutation) + "%"}</td>` : ""}
         <td class="loc">${esc(f.file)}:${f.startLine}–${f.endLine}</td>
-        <td><div class="tags">${tags(f)}</div></td></tr>`).join("");
+        <td><div class="tags">${tags(f)}</div></td></tr>`).join("") ||
+        `<tr><td colspan="10" class="empty">No functions match.</td></tr>`;
       const more = $("more-rows");
       more.hidden = list.length <= view.limit;
       more.textContent = `Show ${Math.min(100, list.length - view.limit)} more`;

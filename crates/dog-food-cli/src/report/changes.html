@@ -129,11 +129,11 @@ const REPORT = /*DGF_DATA*/null;
 
   /* Before and after */
   (function dumbbell() {
-    /* What a reviewer needs first: functions that got worse, then new ones, then the rest. */
+    /* The biggest changes, in the order a reviewer needs them: functions that got worse, then new ones, then the rest. */
     const priority = { worse: 0, new: 1, better: 2, removed: 3 };
-    const moved = rows.filter(r => r.change !== "same")
-      .sort((a, b) => priority[a.change] - priority[b.change] || Math.abs(b.delta) - Math.abs(a.delta) || (b.after ?? 0) - (a.after ?? 0));
-    const shown = moved.slice(0, 30);
+    const bySize = (a, b) => Math.abs(b.delta) - Math.abs(a.delta) || (b.after ?? 0) - (a.after ?? 0);
+    const moved = rows.filter(r => r.change !== "same").sort(bySize);
+    const shown = moved.slice(0, 30).sort((a, b) => priority[a.change] - priority[b.change] || bySize(a, b));
     if (!shown.length) {
       $("dumbbell").innerHTML = `<p class="note">${rows.length ? `${plural(rows.length, "function")} changed, but no score moved.` : "No functions changed compared with the base."}</p>`;
       return;
@@ -161,7 +161,7 @@ const REPORT = /*DGF_DATA*/null;
         body += `<line x1="${x(r.before)}" x2="${x(r.after)}" y1="${y}" y2="${y}" stroke="${lineColor[r.change] || "var(--faint)"}" stroke-width="3" stroke-linecap="round" opacity="0.75"/>`;
       }
       if (r.before != null) body += `<circle cx="${x(r.before)}" cy="${y}" r="5.5" fill="var(--surface)" stroke="${r.after == null ? "var(--faint)" : "var(--muted)"}" stroke-width="2"/>`;
-      if (r.after != null) body += `<circle cx="${x(r.after)}" cy="${y}" r="6.5" fill="${r.change === "new" ? "var(--accent)" : color(r.status)}" stroke="var(--surface)" stroke-width="1.5"/>`;
+      if (r.after != null) body += `<circle cx="${x(r.after)}" cy="${y}" r="6.5" fill="${r.change === "new" ? "var(--accent)" : lineColor[r.change] || "var(--faint)"}" stroke="var(--surface)" stroke-width="1.5"/>`;
       const end = x(Math.max(r.before ?? 0, r.after ?? 0)) + 12;
       const label = r.change === "new" ? `new · ${r.after}` : r.change === "removed" ? "removed" : signed(r.delta);
       const tone = r.delta > 0 ? "var(--fail)" : r.delta < 0 ? "var(--ok)" : "var(--muted)";
@@ -183,20 +183,21 @@ const REPORT = /*DGF_DATA*/null;
       return entries.length ? entries.map(([k, n]) => `<span class="tag">${esc(k)} <b>×${n}</b></span>`).join("") : `<span class="tag">${f.change === "removed" ? "removed" : "no branches"}</span>`;
     };
     const deltaCell = d => `<span class="delta ${d > 0 ? "up" : d < 0 ? "down" : "flat"}">${signed(d)}</span>`;
-    function draw() {
-      const q = view.q.toLowerCase();
-      const list = rows.filter(r => (view.change === "all" || r.change === view.change) &&
-        (!q || r.name.toLowerCase().includes(q) || r.file.toLowerCase().includes(q)));
-      $("count").textContent = plural(list.length, "function");
-      $("rows").innerHTML = list.map(r => `<tr class="${r.counted && r.status !== "ok" ? r.status : ""}">
+    const show = pagedRows("rows", r => `<tr class="${r.counted && r.status !== "ok" ? r.status : ""}">
         <td><span class="pill ${r.change}">${r.change}</span></td>
         <td class="num"><span class="scorepair"><span class="was">${r.before ?? "–"} →</span> ${r.after ?? "–"}</span></td>
         <td class="num">${deltaCell(r.delta)}</td>
         <td>${r.change === "removed" ? "–" : `<span class="pill ${r.status}">${r.status}</span>`}</td>
         <td class="fn">${esc(r.name)}</td>
         <td class="loc">${esc(r.file)}:${r.startLine}–${r.endLine}</td>
-        <td><div class="tags">${tags(r)}</div></td></tr>`).join("") ||
-        `<tr><td colspan="7" class="empty">No functions match.</td></tr>`;
+        <td><div class="tags">${tags(r)}</div></td></tr>`,
+      `<tr><td colspan="7" class="empty">No functions match.</td></tr>`);
+    function draw() {
+      const q = view.q.toLowerCase();
+      const list = rows.filter(r => (view.change === "all" || r.change === view.change) &&
+        (!q || r.name.toLowerCase().includes(q) || r.file.toLowerCase().includes(q)));
+      $("count").textContent = plural(list.length, "function");
+      show(list);
     }
     $("search").addEventListener("input", e => { view.q = e.target.value; draw(); });
     $("change-filter").addEventListener("click", e => {
