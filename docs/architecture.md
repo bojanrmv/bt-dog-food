@@ -30,7 +30,7 @@ The CLI finds files, applies settings and writes reports. `dog-food-core` does t
 **Discovery** (`dog-food-cli/src/discover.rs`)
 
 - Walks the target paths with the `ignore` crate, honoring `.gitignore`.
-- Picks a language by extension: `.cs` is C#; `.rs` is Rust; `.ts`, `.mts`, `.cts`, `.js`, `.mjs` and `.cjs` are TypeScript; `.tsx` and `.jsx` are TSX.
+- Picks a language by extension: `.cs` is C#; `.rs` is Rust; `.ts`, `.mts` and `.cts` are TypeScript; `.tsx`, `.jsx`, `.js`, `.mjs` and `.cjs` are TSX, since JavaScript files may hold JSX.
 - Applies excludes and skips generated files (`*.g.cs`, `*.Designer.cs`, `*.d.ts`).
 
 **Parsing** (`dog-food-core/src/lib.rs`)

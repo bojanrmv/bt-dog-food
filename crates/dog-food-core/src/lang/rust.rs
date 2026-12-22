@@ -37,8 +37,19 @@ impl LanguageAnalyzer for RustAnalyzer {
             // A match with n arms adds n - 1 paths.
             "match_arm" if has_later_arm(node) => Some("match arm"),
             "binary_expression" => logical_operator(node, &["&&", "||"]),
+            // `if let Some(x) = a && b`: one node for the whole chain.
+            "let_chain" => Some("&&"),
             _ => None,
         }
+    }
+
+    fn weight(&self, node: Node) -> u32 {
+        if node.kind() != "let_chain" {
+            return 1;
+        }
+        let mut cursor = node.walk();
+        let operators = node.children(&mut cursor).filter(|n| n.kind() == "&&");
+        operators.count() as u32
     }
 
     fn nests(&self, node: Node) -> bool {
@@ -96,6 +107,23 @@ mod tests {
             .find(|f| f.name == name)
             .unwrap_or_else(|| panic!("no function `{name}` in {functions:#?}"))
             .complexity
+    }
+
+    #[test]
+    fn let_chains_count_each_operator() {
+        for (condition, complexity, cognitive) in [
+            ("let Some(x) = a && b && x > 3", 4, 2),
+            ("b && let Some(x) = a && x > 3", 4, 2),
+            ("let Some(x) = a && (b || x > 3)", 4, 3),
+            ("let Some(x) = a", 2, 1),
+        ] {
+            for keyword in ["if", "while"] {
+                let src = format!("fn f(a: Option<i32>, b: bool) {{ {keyword} {condition} {{}} }}");
+                let found = metrics(&src, "f");
+                let scores = (found.complexity, found.cognitive);
+                assert_eq!(scores, (complexity, cognitive), "{src}");
+            }
+        }
     }
 
     #[test]

@@ -122,6 +122,27 @@ mod tests {
     }
 
     #[test]
+    fn only_an_if_continues_an_else() {
+        let nested = "function f(a: any) { return a.x ? 1 : a.y ? 2 : a.z ? 3 : 4; }";
+        assert_eq!(metrics(nested, "f").cognitive, 1 + 2 + 3);
+        // if +1, else +1, for +2, if +3: the same with and without braces.
+        let bare = "function f(a: any) { if (a) {} else for (const b of a) { if (b) {} } }";
+        let braces = "function f(a: any) { if (a) {} else { for (const b of a) { if (b) {} } } }";
+        assert_eq!(metrics(bare, "f").cognitive, 7);
+        assert_eq!(metrics(braces, "f").cognitive, 7);
+    }
+
+    #[test]
+    fn javascript_files_may_hold_jsx() {
+        for name in ["App.js", "App.mjs", "App.cjs", "App.jsx"] {
+            let language = Language::from_path(std::path::Path::new(name)).unwrap();
+            let src = "function App({ a }) { return a ? <div>{a && <b/>}</div> : null; }";
+            let found = analyze_source(src, language).unwrap();
+            assert_eq!((found.len(), found[0].complexity), (1, 3), "{name}");
+        }
+    }
+
+    #[test]
     fn straight_line_function_is_one() {
         assert_eq!(
             complexity(

@@ -43,6 +43,9 @@ fn nests(node: Node, nesting: &[&str]) -> bool {
 }
 
 fn is_else_if(node: Node) -> bool {
+    if !matches!(node.kind(), "if_statement" | "if_expression") {
+        return false;
+    }
     let Some(parent) = node.parent() else {
         return false;
     };
@@ -67,8 +70,10 @@ impl Language {
         match ext {
             "cs" => Some(Language::CSharp),
             "rs" => Some(Language::Rust),
-            "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Language::TypeScript),
-            "tsx" | "jsx" => Some(Language::Tsx),
+            "ts" | "mts" | "cts" => Some(Language::TypeScript),
+            // JavaScript has none of the syntax that JSX takes away from
+            // TypeScript (`<T>value`), and React code is often in `.js` files.
+            "tsx" | "jsx" | "js" | "mjs" | "cjs" => Some(Language::Tsx),
             _ => None,
         }
     }

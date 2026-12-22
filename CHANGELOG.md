@@ -16,6 +16,11 @@ Faster:
 
 Fixed:
 
+- `dgf changes` no longer passes a new function above the fail limit because another function has the same name (an overload, or anonymous functions side by side). Functions that share a name are matched by their text, then their parameters, then their order.
+- `dgf baseline` accepts every overload it saved, whatever other overloads stand between them. Existing baseline files work as they are.
+- `dgf analyze`: JSX in `.js`, `.mjs` and `.cjs` files is read; it was a syntax error, and components could be missing from the report.
+- `dgf analyze` on Rust counts each `&&` of a `let` chain (`if let Some(x) = a && b`), so some scores go up.
+- Cognitive complexity in C# and TypeScript: a `?:` inside the last part of another, and a loop right after `else`, count as nested, so some scores go up.
 - `dgf mutate` on C#: a mutant in a method that fills a static value on first use (`built ??= Build()`) gets the same verdict in every run. It ran only with the test that happened to ask for the value first; now it runs with every test.
 - `dgf hook install` and the VS Code extension work on Windows with a `dgf` from `dotnet tool install -g dgf`, and the hook with one from a tool manifest. The hook blocked every commit, and the extension did not start. Run `dgf hook install` again in repositories that have the hook.
 - `dgf changes --staged`, so the hook too, works before a repository's first commit.
