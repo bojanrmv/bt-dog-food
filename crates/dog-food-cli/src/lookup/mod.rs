@@ -63,7 +63,7 @@ pub fn shown(path: &Path, cwd: &Path) -> String {
 pub fn read(path: &Path) -> Result<(String, Language), String> {
     let language = Language::from_path(path)
         .ok_or_else(|| "not a C#, TypeScript, JavaScript or Rust file".to_string())?;
-    let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let text = dog_food_core::read_source(path).map_err(|err| err.to_string())?;
     Ok((text, language))
 }
 

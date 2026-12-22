@@ -16,6 +16,9 @@ Faster:
 
 Fixed:
 
+- Commands no longer pass when they checked nothing: `dgf dup` on a path that does not exist exits with 3, `dgf coverage` with 2 when the reports have no file of this repository, and a `--coverage` file that is not a coverage report is an error (exit code 2). `dgf analyze` warns when the reports have none of the scanned files.
+- Source files in UTF-16 or Latin-1 are read. They were skipped with a warning, by `dgf dup` without one. `dgf mutate` still needs UTF-8.
+- `dgf analyze --coverage` and `dgf dup --coverage` match files as strictly as `dgf coverage`: a file no longer gets the coverage of another one with the same name. The report's path must end like the file's path in the repository.
 - `dgf mutate` on C#: a mutant in a method that fills a static value on first use (`built ??= Build()`) gets the same verdict in every run. It ran only with the test that happened to ask for the value first; now it runs with every test.
 - `dgf hook install` and the VS Code extension work on Windows with a `dgf` from `dotnet tool install -g dgf`, and the hook with one from a tool manifest. The hook blocked every commit, and the extension did not start. Run `dgf hook install` again in repositories that have the hook.
 - `dgf changes --staged`, so the hook too, works before a repository's first commit.

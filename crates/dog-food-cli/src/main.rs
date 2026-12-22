@@ -414,6 +414,7 @@ fn finish(mut text: String, out: &OutputArgs, code: u8) -> Result<(), Failure> {
             0 => "pass: nothing above the fail limit",
             EXIT_FAIL => "fail: something is above the fail limit or the mutation score is below break; the report above is complete",
             EXIT_BUDGET => "budget: --max-minutes ran out; run the same command again to test the rest (results so far are cached)",
+            EXIT_IO => "not checked: a changed file could not be read; the warnings name it",
             _ => "see the exit codes in the README",
         };
         text.push_str(&format!(
@@ -451,19 +452,18 @@ fn analyze(args: AnalyzeArgs) -> Result<ExitCode, Failure> {
 
     let started = Instant::now();
     let mut settings = settings;
-    let (reports, warnings) = scan(&args.paths, std::mem::take(&mut settings.excludes))?;
+    let (reports, mut warnings) = scan(&args.paths, std::mem::take(&mut settings.excludes))?;
     let mut rows = rows(&reports, &settings.limits);
     if let Some(baseline) = &baseline {
         baseline::apply(&mut rows, baseline, &settings.config_dir);
     }
+    let root = git::root(&settings.cwd).unwrap_or_else(|_| settings.cwd.clone());
     if let Some(coverage) = &coverage {
-        apply_coverage(&mut rows, coverage, &settings.limits);
+        if !apply_coverage(&mut rows, coverage, &settings.limits, &root) {
+            warnings.push("no scanned file is in the coverage reports, so no function has coverage: a report's paths must end like the files' paths in the repository".to_string());
+        }
     }
-    apply_mutation(
-        &mut rows,
-        &git::root(&settings.cwd).unwrap_or_else(|_| settings.cwd.clone()),
-        &settings,
-    );
+    apply_mutation(&mut rows, &root, &settings);
     let run = Run {
         paths: args
             .paths
@@ -546,12 +546,16 @@ fn load_coverage(args: &[PathBuf], settings: &Settings) -> Result<Option<Coverag
 }
 
 /// Adds coverage and a CRAP score to every row the reports cover; a CRAP score
-/// above its limit raises the status (ignored functions stay ignored).
-fn apply_coverage(rows: &mut [Row], coverage: &Coverage, limits: &Limits) {
+/// above its limit raises the status (ignored functions stay ignored). False
+/// when the reports have none of the files.
+fn apply_coverage(rows: &mut [Row], coverage: &Coverage, limits: &Limits, root: &Path) -> bool {
+    let mut found = rows.is_empty();
     for row in rows {
-        let Some(lines) = coverage.for_file(Path::new(&row.file)) else {
+        let file = discover::absolute(Path::new(&row.file));
+        let Some(lines) = coverage.for_file(&file, root) else {
             continue;
         };
+        found = true;
         let f = row.function;
         row.coverage = coverage::ratio(lines, f.start_line, f.end_line);
         row.crap = row
@@ -561,6 +565,7 @@ fn apply_coverage(rows: &mut [Row], coverage: &Coverage, limits: &Limits) {
             row.status = row.status.max(limits.crap.status(crap));
         }
     }
+    found
 }
 
 /// Mutation scores from the mutation cache, for functions whose code has not
@@ -634,7 +639,11 @@ fn compare(args: ChangesArgs) -> Result<ExitCode, Failure> {
     ));
     run.warnings.splice(0..0, base_warnings);
 
-    let code = fail_code(run.verdict() == Status::Fail);
+    let code = match run.verdict() {
+        Status::Fail => EXIT_FAIL,
+        _ if run.unchecked => EXIT_IO,
+        _ => 0,
+    };
     finish(
         report::changes::render(&run, args.out.format),
         &args.out,

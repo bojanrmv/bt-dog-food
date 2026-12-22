@@ -365,6 +365,7 @@ mod tests {
             rows,
             elapsed: Duration::from_millis(5),
             warnings: Vec::new(),
+            unchecked: false,
         }
     }
 

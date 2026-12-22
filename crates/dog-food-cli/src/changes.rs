@@ -92,6 +92,8 @@ pub struct ChangesRun {
     pub rows: Vec<ChangedFunction>,
     pub elapsed: Duration,
     pub warnings: Vec<String>,
+    /// A changed file could not be read, so nothing is known about it.
+    pub unchecked: bool,
 }
 
 impl ChangesRun {
@@ -166,10 +168,14 @@ pub fn collect(request: Request) -> Result<ChangesRun, String> {
             shown.join(", ")
         ));
     }
+    let mut unchecked = false;
     for result in results {
         match result {
             Ok(mut list) => rows.append(&mut list),
-            Err(err) => warnings.push(err),
+            Err(err) => {
+                unchecked = true;
+                warnings.push(format!("not checked: {err}"));
+            }
         }
     }
     rows.sort_by_key(|row| (std::cmp::Reverse(row.delta()), std::cmp::Reverse(row.after)));
@@ -187,6 +193,7 @@ pub fn collect(request: Request) -> Result<ChangesRun, String> {
         rows,
         elapsed: started.elapsed(),
         warnings,
+        unchecked,
     })
 }
 

@@ -66,6 +66,14 @@ fn riskiest(
         .max_by(|a, b| a.score().total_cmp(&b.score()))
 }
 
+/// The repository `folder` is in, else `folder` itself.
+fn repository(folder: &Path) -> &Path {
+    let mut around = folder.ancestors();
+    around
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(folder)
+}
+
 /// The risk of the innermost function holding a copy.
 fn risk_of(
     copy: &Copy,
@@ -78,7 +86,7 @@ fn risk_of(
         .filter(|f| f.start_line <= copy.start_line && copy.end_line <= f.end_line)
         .min_by_key(|f| f.end_line - f.start_line)?;
     let covered = coverage
-        .and_then(|c| c.for_file(&root.join(&copy.file)))
+        .and_then(|c| c.for_file(&root.join(&copy.file), repository(root)))
         .and_then(|lines| coverage::ratio(lines, function.start_line, function.end_line));
     Some(Risk {
         function: copy

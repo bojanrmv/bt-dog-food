@@ -165,6 +165,9 @@ fn wanted(
             .into_iter()
             .filter(|file| !is_test_code(file) && in_reports(coverage, file, root).is_some())
             .collect();
+        if covered.is_empty() {
+            return Err(usage("no source file here is in the coverage reports: a report's paths must end like the files' paths in the repository".to_string()));
+        }
         let heading = format!(
             "coverage: {} source files in the reports, {reports} reports\n",
             covered.len()

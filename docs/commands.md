@@ -380,5 +380,5 @@ It prints the `code --install-extension` command that installs the file. `dgf` d
 | 0 | Nothing above the `fail` limit (for `changes`: no new or worse function above it) |
 | 1 | Something is above the `fail` limit, the mutation score is below `--fail-under`, `dgf dup` crossed `--fail-above` or `--fail-on-copies`, or a file is below `dgf coverage --floor`. The report is still complete. For `outline`, `show` and `refs`: nothing that was asked for was found. |
 | 2 | Usage or settings error: unknown option, invalid `dgf.toml`, not a git repository for `changes`, a format the command does not support |
-| 3 | A path to scan or the history folder does not exist, or a report could not be written. A missing `--coverage` path exits with 2. |
+| 3 | A path to scan or the history folder does not exist, a file that `changes` should check could not be read, or a report could not be written. A missing `--coverage` path exits with 2. |
 | 4 | `dgf mutate --max-minutes` ran out before every mutant was tested |
