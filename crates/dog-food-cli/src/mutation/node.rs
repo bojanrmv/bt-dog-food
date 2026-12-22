@@ -1219,6 +1219,15 @@ impl Engine for NodeTests {
         true
     }
 
+    /// A runner kept alive does one run at a time: another one would only wait
+    /// for it, and could have held the mutants that come back meanwhile.
+    fn places(&self, jobs: usize) -> usize {
+        let runners = self.warm.values().map(Vec::len).max();
+        runners
+            .filter(|_| self.all_warm())
+            .map_or(jobs, |n| n.min(jobs))
+    }
+
     fn confirms_together(&self) -> bool {
         self.repeats_tests() && self.copies.load(Ordering::Relaxed)
     }
