@@ -23,6 +23,7 @@ mod evidence;
 mod exec;
 mod keep;
 pub mod log;
+pub mod meter;
 mod names;
 mod node;
 pub mod priority;
@@ -40,6 +41,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use keep::{Keep, Keeper};
+use meter::Meter;
 use queue::Packed;
 use serde::Serialize;
 
@@ -118,6 +120,8 @@ pub struct Options {
     pub no_mix: bool,
     /// Report the cached results only; test nothing (`--cached`).
     pub cached_only: bool,
+    /// Shows how far the run is.
+    pub meter: Meter,
 }
 
 /// When a test run counts as hanging: (startup +
@@ -1558,9 +1562,16 @@ fn run_language(
         engine,
         reach: &reach,
     };
-    let mut keep = keeper.now_and_then();
-    let killers = test_mutants(engine, &candidates, &reach, options, result, &mut keep)?;
-    drop(keep);
+    let mut save = keeper.now_and_then();
+    let before = result.outcomes.len();
+    let mut keep = |result: &RunResult, killers: &Killers| {
+        options.meter.decided(result.outcomes.len() - before);
+        save(result, killers);
+    };
+    let killers = options.meter.during(candidates.len(), || {
+        test_mutants(engine, &candidates, &reach, options, result, &mut keep)
+    })?;
+    drop(save);
     result.mutants += tested.elapsed();
     count_skipped(skipped, &mut reach, result);
     log_end(&candidates, result, tested);
@@ -2412,18 +2423,20 @@ struct Runner<'a> {
     timeouts: Timeouts,
     /// How many solo runs go on at once.
     places: usize,
+    meter: &'a Meter,
     done: std::sync::atomic::AtomicUsize,
     again: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> Runner<'a> {
-    fn new(engine: &'a dyn Engine, reach: &'a Reach, options: &Options) -> Runner<'a> {
+    fn new(engine: &'a dyn Engine, reach: &'a Reach, options: &'a Options) -> Runner<'a> {
         Runner {
             engine,
             reach,
             budget: options.budget,
             timeouts: options.timeouts,
             places: options.jobs.max(1),
+            meter: &options.meter,
             done: std::sync::atomic::AtomicUsize::new(0),
             again: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -2553,23 +2566,20 @@ impl<'a> Runner<'a> {
         if self.budget.spent() {
             return Ok(Ran::Skipped);
         }
+        let going = self.meter.run();
         let ran = run(self.budget.limit(limit))?;
-        let n = self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        tell!("\r  test runs finished: {n}");
+        drop(going);
+        self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if timed_out(&ran) && self.budget.spent() {
             return Ok(Ran::Skipped);
         }
         Ok(Ran::Done(ran))
     }
 
-    /// Ends the progress line; returns how many runs were started and how
-    /// many of them were second runs after a timeout.
+    /// How many runs were started, and how many of them were second runs
+    /// after a timeout.
     fn finish(self) -> (usize, usize) {
-        let started = self.done.into_inner();
-        if started > 0 {
-            tellln!();
-        }
-        (started, self.again.into_inner())
+        (self.done.into_inner(), self.again.into_inner())
     }
 }
 
@@ -2798,6 +2808,7 @@ mod tests {
             rerun_survivors: false,
             no_mix: false,
             cached_only: false,
+            meter: Meter::default(),
         }
     }
 

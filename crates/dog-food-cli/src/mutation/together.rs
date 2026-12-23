@@ -173,6 +173,7 @@ pub fn confirm(
             group.len()
         );
         let few = found.len() * 2 < group.len();
+        options.meter.decided_more(found.len());
         confirmed.extend(found);
         if few {
             break;
