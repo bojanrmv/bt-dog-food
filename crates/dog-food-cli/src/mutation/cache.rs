@@ -549,7 +549,10 @@ pub fn function_text(source: &str, start: usize, end: usize) -> Option<(usize, &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mutation::keep::Keeper;
     use crate::mutation::sandbox::Kind;
+    use crate::mutation::tests::Fake;
+    use crate::mutation::{Reach, RunResult};
 
     #[test]
     fn another_versions_results_are_not_reused() {
@@ -674,6 +677,37 @@ mod tests {
         // The test to try first is still known.
         let earlier = cache.earlier(&[&target], &scope(root.path(), 1, 2));
         assert_eq!(earlier.killer, killers.killer);
+    }
+
+    #[test]
+    fn a_run_that_never_ends_leaves_what_it_decided() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let source = "class C {\n  int F(int a, int b) { return a + b * 2; }\n}\n";
+        let target = target(root.path(), "Shop.cs", source);
+        let engine = Fake {
+            pack: Box::new(|_| Ok(None)),
+            solo: Box::new(|_| Err("not run".into())),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let result = RunResult {
+            outcomes: HashMap::from([(0, Outcome::Survived), (1, Outcome::NoCoverage)]),
+            ..RunResult::default()
+        };
+        Keeper {
+            cache: &mut Cache::load(&dir),
+            targets: &[&target],
+            scope: &scope(root.path(), 1, 1),
+            engine: &engine,
+            reach: &Reach::default(),
+        }
+        .save(&result, &HashMap::new());
+        // Whether no test reaches a mutant is only sure at the end.
+        assert_eq!(
+            Cache::load(&dir).lookup(&[&target], &scope(root.path(), 1, 1)),
+            HashMap::from([(0, Outcome::Survived)])
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@ mod check;
 mod dotnet;
 mod evidence;
 mod exec;
+mod keep;
 pub mod log;
 mod node;
 pub mod priority;
@@ -37,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use keep::{Keep, Keeper};
 use queue::Packed;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -879,6 +881,8 @@ pub fn run(targets: &mut [Target], options: &Options) -> Result<RunResult, Strin
         {
             finished += 1;
         }
+        // The next language can take hours.
+        cache.save()?;
     }
     note_filtered(targets, options, &mut result);
     timings(targets, options, &mut cache, &mut result);
@@ -926,7 +930,7 @@ fn run_one(
     if options.rerun_survivors {
         earlier.passed.clear();
     }
-    let learned = test_open(language, &scope, &pending, options, earlier, result);
+    let learned = test_open(language, &scope, &pending, options, earlier, cache, result);
     store(cache, &pending, &scope, &learned, result);
     note_left_out(&scope, &pending, result);
     true
@@ -993,6 +997,7 @@ fn test_open(
     pending: &[&Target],
     options: &Options,
     earlier: cache::Learned,
+    cache: &mut cache::Cache,
     result: &mut RunResult,
 ) -> cache::Learned {
     let open: Vec<usize> = pending
@@ -1023,7 +1028,7 @@ fn test_open(
     // Before the sandbox copies them: a test file edited during the run is
     // not the one that ran.
     scope.prints();
-    run_language(scope, pending, options, earlier, result).unwrap_or_else(|err| {
+    run_language(scope, pending, options, earlier, cache, result).unwrap_or_else(|err| {
         failed(language, err, pending, result);
         cache::Learned::default()
     })
@@ -1037,20 +1042,23 @@ fn store(
     learned: &cache::Learned,
     result: &RunResult,
 ) {
-    let fresh: HashMap<usize, Outcome> = result
-        .outcomes
-        .iter()
-        .filter(|(id, _)| !result.cached.contains(id))
-        .map(|(id, outcome)| (*id, *outcome))
-        .collect();
     cache.store(
         pending,
         scope,
-        &fresh,
+        &fresh_outcomes(result),
         learned,
         &result.reached_files,
         &result.reached,
     );
+}
+
+/// The outcomes this run found itself.
+fn fresh_outcomes(result: &RunResult) -> HashMap<usize, Outcome> {
+    let outcomes = result.outcomes.iter();
+    outcomes
+        .filter(|(id, _)| !result.cached.contains(id))
+        .map(|(id, outcome)| (*id, *outcome))
+        .collect()
 }
 
 /// Records that `language`'s run failed: its mutants without a result stay
@@ -1370,6 +1378,7 @@ fn run_language(
     targets: &[&Target],
     options: &Options,
     earlier: cache::Learned,
+    cache: &mut cache::Cache,
     result: &mut RunResult,
 ) -> Result<cache::Learned, String> {
     let started = Instant::now();
@@ -1464,13 +1473,16 @@ fn run_language(
         .flat_map(|f| f.mutants.iter().map(|m| m.id))
         .filter(|id| !result.outcomes.contains_key(id))
         .collect();
-    let killers = test_mutants(
-        prepared.engine.as_ref(),
-        &candidates,
-        &reach,
-        options,
-        result,
-    )?;
+    let keeper = Keeper {
+        cache,
+        targets,
+        scope,
+        engine,
+        reach: &reach,
+    };
+    let mut keep = keeper.now_and_then();
+    let killers = test_mutants(engine, &candidates, &reach, options, result, &mut keep)?;
+    drop(keep);
     result.mutants += tested.elapsed();
     count_skipped(skipped, &mut reach, result);
     log_end(&candidates, result, tested);
@@ -1479,12 +1491,27 @@ fn run_language(
     untested_by_failing(judged_by_failing, result);
     result.notes.extend(prepared.engine.notes());
     mark_untested(&prepared.files, result, Untested::TestRuns);
-    Ok(cache::Learned {
-        passed: passed_prints(&reach, scope, prepared.engine.as_ref(), result),
-        killer: quickest_killers(&killers, &reach),
-        killed_by: killer_files(killers, &reach),
-    })
+    let engine = prepared.engine.as_ref();
+    Ok(learned(&reach, scope, engine, result, &killers))
 }
+
+/// What to remember about the mutants besides their outcomes.
+fn learned(
+    reach: &Reach,
+    scope: &Scope,
+    engine: &dyn Engine,
+    result: &RunResult,
+    killers: &Killers,
+) -> cache::Learned {
+    cache::Learned {
+        passed: passed_prints(reach, scope, engine, result),
+        killer: quickest_killers(killers, reach),
+        killed_by: killer_files(killers, reach),
+    }
+}
+
+/// The tests that killed each mutant.
+type Killers = HashMap<usize, Vec<String>>;
 
 /// Takes the tests that survivors of an earlier run passed, and that did not
 /// change since, out of `reach`; a mutant with no other test is a survivor
@@ -1878,17 +1905,14 @@ fn mark_untested(files: &[FileMutants], result: &mut RunResult, step: Untested) 
 
 /// The repository files of each mutant's killing tests; empty when a
 /// killing test's file is not known, so the cache relies on every test.
-fn killer_files(
-    killers: HashMap<usize, Vec<String>>,
-    reach: &Reach,
-) -> HashMap<usize, Vec<String>> {
+fn killer_files(killers: &Killers, reach: &Reach) -> HashMap<usize, Vec<String>> {
     killers
-        .into_iter()
+        .iter()
         .map(|(id, tests)| {
             let files: Option<Vec<&Vec<String>>> =
                 tests.iter().map(|t| reach.files.get(t)).collect();
             let unique: BTreeSet<String> = files.into_iter().flatten().flatten().cloned().collect();
-            (id, unique.into_iter().collect())
+            (*id, unique.into_iter().collect())
         })
         .collect()
 }
@@ -1918,7 +1942,8 @@ fn test_mutants(
     reach: &Reach,
     options: &Options,
     result: &mut RunResult,
-) -> Result<HashMap<usize, Vec<String>>, String> {
+    keep: &mut Keep,
+) -> Result<Killers, String> {
     let (reached, unreached): (Vec<usize>, Vec<usize>) = candidates
         .iter()
         .partition(|id| reach.by_mutant.contains_key(id) || reach.outside.contains(id));
@@ -1938,12 +1963,14 @@ fn test_mutants(
             ..Packed::default()
         }
     } else {
-        queue::run(engine, &reached, reach, options, result, &mut killers)?
+        queue::run(engine, &reached, reach, options, result, &mut killers, keep)?
     };
     let confirmed = together::confirm(engine, &survivors, reach, options, result)?;
+    keep(result, &killers);
     solo.retain(|id| !confirmed.contains(id));
     let left: Vec<usize> = solo.iter().copied().collect();
     let decided = together::modules(engine, &left, reach, options, result, &mut killers)?;
+    keep(result, &killers);
     solo.retain(|id| !decided.contains(id));
     fresh.extend(solo.iter().filter(|id| engine.keeps_state(**id)));
     let runner = Runner::new(engine, reach, options)?;
@@ -1953,15 +1980,23 @@ fn test_mutants(
     // the start, which is final.
     let mut again = Vec::new();
     let solo: Vec<usize> = solo.into_iter().collect();
-    for (id, run, tag) in runner.solos(&solo, &fresh) {
-        if let Some(id) = solo_done(engine, id, run, &tag, reach, result, &mut killers) {
-            again.push(id);
-        }
-    }
+    runner.solos(&solo, &fresh, |id, run, tag| {
+        again.extend(solo_done(
+            engine,
+            id,
+            run,
+            &tag,
+            reach,
+            result,
+            &mut killers,
+        ));
+        keep(result, &killers);
+    });
     let all: BTreeSet<usize> = again.iter().copied().collect();
-    for (id, run, tag) in runner.solos(&again, &all) {
+    runner.solos(&again, &all, |id, run, tag| {
         solo_done(engine, id, run, &tag, reach, result, &mut killers);
-    }
+        keep(result, &killers);
+    });
     let (started, retries) = runner.finish();
     result.test_runs += started;
     result.retries += retries;
@@ -2319,20 +2354,29 @@ impl<'a> Runner<'a> {
         self.confirmed(limit, tag, solo)
     }
 
-    /// Each mutant's solo run; the mutants in `fresh` run in a new process.
+    /// Each mutant's solo run, told to `done` as it ends; the mutants in
+    /// `fresh` run in a new process.
     fn solos(
         &self,
         ids: &[usize],
         fresh: &BTreeSet<usize>,
-    ) -> Vec<(usize, Result<Ran<SoloRun>, String>, String)> {
-        self.pool.install(|| {
-            ids.par_iter()
-                .map(|&id| {
-                    let (run, tag) = self.solo(id, fresh.contains(&id));
-                    (id, run, tag)
-                })
-                .collect()
-        })
+        mut done: impl FnMut(usize, Result<Ran<SoloRun>, String>, String),
+    ) {
+        let (sender, runs) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                self.pool.install(|| {
+                    ids.par_iter().for_each_with(sender, |sender, &id| {
+                        let (run, tag) = self.solo(id, fresh.contains(&id));
+                        // Nobody listens any more only when the receiver panicked.
+                        let _ = sender.send((id, run, tag));
+                    });
+                });
+            });
+            for (id, run, tag) in runs {
+                done(id, run, tag);
+            }
+        });
     }
 
     /// A solo run and the tag of its last attempt. A busy machine makes slow
@@ -2913,6 +2957,7 @@ mod tests {
             &reach,
             &options(std::path::Path::new(".")),
             &mut result,
+            &mut |_, _| {},
         )
         .unwrap();
         // The fake's fresh run reports the same polluted failure, which a
@@ -3043,7 +3088,7 @@ mod tests {
             let reach = timed_reach(&[(4, &["A"])]);
             let options = options(std::path::Path::new("."));
             let mut result = RunResult::default();
-            test_mutants(&fake, &[4], &reach, &options, &mut result).unwrap();
+            test_mutants(&fake, &[4], &reach, &options, &mut result, &mut |_, _| {}).unwrap();
             let calls = fake.calls.lock().unwrap();
             let solos = calls.iter().filter(|c| c.starts_with("s4")).count();
             assert_eq!(solos, runs, "{calls:?}");
@@ -3068,13 +3113,45 @@ mod tests {
         let options = options(std::path::Path::new("."));
         let mut result = RunResult::default();
         let mut killers = HashMap::new();
-        let packed = packed(&fake, &[4], &reach, &options, &mut result, &mut killers).unwrap();
+        let packed = packed(
+            &fake,
+            &[4],
+            &reach,
+            &options,
+            &mut result,
+            &mut killers,
+            &mut |_, _| {},
+        )
+        .unwrap();
         // One run alone, which decides it, and no pack after the one that timed out.
         assert_eq!(fake.calls(), ["p0 A", "p0 B,C", "s4 mutant 4"]);
         assert!(packed.solo.is_empty());
         assert_eq!(packed.tried[&4], set(&["A"]));
         assert_eq!(result.outcomes[&4], Outcome::Survived);
         assert!(killers[&4].is_empty());
+    }
+
+    #[test]
+    fn every_decision_is_told_as_it_falls() {
+        // Mutant 1 dies in its pack; 2 and 3 run alone, after the packs.
+        let fake = Fake {
+            pack: Box::new(|_| Ok(Some(TestResults::of([("A".to_string(), false)].into())))),
+            solo: Box::new(|_| Ok((TestRun::Passed, passed(&["A"])))),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let mut reach = timed_reach(&[(1, &["A"])]);
+        reach.outside.extend([2, 3]);
+        let mut options = options(std::path::Path::new("."));
+        for no_mix in [false, true] {
+            options.no_mix = no_mix;
+            let mut told = Vec::new();
+            let mut keep = |result: &RunResult, _: &Killers| told.push(result.outcomes.len());
+            let mut result = RunResult::default();
+            test_mutants(&fake, &[1, 2, 3], &reach, &options, &mut result, &mut keep).unwrap();
+            told.dedup();
+            assert!(told.ends_with(&[1, 2, 3]), "{told:?}");
+        }
     }
 
     #[test]
@@ -3095,7 +3172,15 @@ mod tests {
         let reach = timed_reach(&[(1, &["A"]), (2, &["B"])]);
         let mut result = RunResult::default();
         let options = options(std::path::Path::new("."));
-        let killers = test_mutants(&fake, &[1, 2], &reach, &options, &mut result).unwrap();
+        let killers = test_mutants(
+            &fake,
+            &[1, 2],
+            &reach,
+            &options,
+            &mut result,
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert_eq!(result.outcomes[&1], Outcome::Killed);
         assert_eq!(killers[&1], ["A"]);
         assert_eq!(result.outcomes[&2], Outcome::Survived);
@@ -3110,7 +3195,16 @@ mod tests {
         options.jobs = 2;
         let ids: Vec<usize> = entries.iter().map(|(id, _)| *id).collect();
         let (mut result, mut killers) = (RunResult::default(), HashMap::new());
-        packed(fake, &ids, &reach, &options, &mut result, &mut killers).unwrap()
+        packed(
+            fake,
+            &ids,
+            &reach,
+            &options,
+            &mut result,
+            &mut killers,
+            &mut |_, _| {},
+        )
+        .unwrap()
     }
 
     #[test]
@@ -3183,7 +3277,16 @@ mod tests {
         reach.again.insert("A".into(), Duration::ZERO);
         let (mut result, mut killers) = (RunResult::default(), HashMap::new());
         let options = options(std::path::Path::new("."));
-        packed(&fake, &[1, 2], &reach, &options, &mut result, &mut killers).unwrap();
+        packed(
+            &fake,
+            &[1, 2],
+            &reach,
+            &options,
+            &mut result,
+            &mut killers,
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert_eq!(fake.calls(), ["p0 A", "p0 A", "p0 C,D"]);
     }
 
@@ -3219,6 +3322,7 @@ mod tests {
             &options,
             &mut result,
             &mut killers,
+            &mut |_, _| {},
         )
         .unwrap();
         (fake.calls(), result.outcomes)
@@ -3281,6 +3385,7 @@ mod tests {
             &options(std::path::Path::new(".")),
             &mut result,
             &mut killers,
+            &mut |_, _| {},
         )
         .unwrap();
         assert!(packed.solo.is_empty());
@@ -3323,6 +3428,7 @@ mod tests {
             &reach,
             &options(std::path::Path::new(".")),
             &mut result,
+            &mut |_, _| {},
         )
         .unwrap();
         // The pack could not run: both go solo, once each; 1's solo fails too.
@@ -3759,7 +3865,7 @@ mod tests {
             (1, vec!["T.a".to_string()]),
             (2, vec!["T.a".to_string(), "T.b".to_string()]),
         ]);
-        let files = killer_files(killers, &reach);
+        let files = killer_files(&killers, &reach);
         assert_eq!(files[&1], ["tests/A.cs"]);
         assert!(files[&2].is_empty());
     }

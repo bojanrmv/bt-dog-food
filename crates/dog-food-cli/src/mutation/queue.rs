@@ -21,11 +21,12 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::keep::Keep;
 use super::worker::Quiet;
 use super::{
     most_cut_short, next_tests, pack, pack_verdict, progress, resolve, settle_survivors, solo_done,
-    Engine, Options, Pack, PackRun, PackVerdict, Ran, Reach, Resolved, RunResult, Runner, SoloRun,
-    TestResults, PACK_TESTS,
+    Engine, Killers, Options, Pack, PackRun, PackVerdict, Ran, Reach, Resolved, RunResult, Runner,
+    SoloRun, TestResults, PACK_TESTS,
 };
 
 /// A test that takes this much longer than twice its normal time may never end.
@@ -45,8 +46,6 @@ pub struct Packed {
     pub survivors: Vec<usize>,
     pub tried: HashMap<usize, BTreeSet<String>>,
 }
-
-type Killers = HashMap<usize, Vec<String>>;
 
 /// What takes a place.
 enum Job {
@@ -121,6 +120,7 @@ pub fn run(
     options: &Options,
     result: &mut RunResult,
     killers: &mut Killers,
+    keep: &mut Keep,
 ) -> Result<Packed, String> {
     let places = engine.places(options.jobs).max(1);
     progress(&format!(
@@ -150,7 +150,7 @@ pub fn run(
             ..Packed::default()
         },
     };
-    queue.work(&runner, places);
+    queue.work(&runner, places, keep);
     let left = queue.left;
     let (started, again) = runner.finish();
     result.test_runs += started;
@@ -180,7 +180,7 @@ impl Running {
 
 impl Queue<'_> {
     /// Keeps every place busy while there is something to run.
-    fn work(&mut self, runner: &Runner, places: usize) {
+    fn work(&mut self, runner: &Runner, places: usize, keep: &mut Keep) {
         let mut free: BTreeSet<usize> = (0..places).collect();
         let (sender, news) = channel();
         std::thread::scope(|scope| loop {
@@ -198,6 +198,7 @@ impl Queue<'_> {
                 return;
             };
             free.extend(self.take_in(news));
+            keep(self.result, self.killers);
         });
     }
 
