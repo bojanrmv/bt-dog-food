@@ -1,16 +1,17 @@
 
 
 // Added by dog-food (dgf mutate --run) in the mutation sandbox only.
-// DGF_MUTANT: one active mutant · DGF_ALONE: one per process · DGF_PLAN: "test<TAB>id:limit" lines · DGF_ACTIVATED: file for the ones that took effect · DGF_REACH: folder for reach records · DGF_CONTROL: file with these, per run
+// DGF_MUTANT: one active mutant · DGF_ALONE: one per process · DGF_PLAN: "test<TAB>id:limit" lines · DGF_ACTIVATED: file for the ones that took effect · DGF_REACH: folder for reach records · DGF_SHARED: file with the names that tests of several files have · DGF_CONTROL: file with these, per run
 function __dgfIs(id: number): boolean {
   const g: any = globalThis;
   const s: any = g.__dgfState || (g.__dgfState = __dgfLoad(g));
   const e: any = g.expect || g[Symbol.for("expect-global")];
   const state: any = e && typeof e.getState === "function" ? e.getState() : undefined;
-  const test: string = (state && state.currentTestName) || "";
   // The spec file running: at module load the test name can still be the
   // last test of another file, which dgf tells apart by this.
   const file: string = (state && state.testPath) || "";
+  const name: string = (state && state.currentTestName) || "";
+  const test: string = s.shared.has(name) ? __dgfPath(s.root, file) + " > " + name : name;
   const key = test + "\t" + id + "\t" + file;
   if (s.reach) {
     const hits = (s.seen.get(key) || 0) + 1;
@@ -30,6 +31,12 @@ function __dgfIs(id: number): boolean {
 // Always true. A function whose return type is inferred runs the copy of its body on this side; the other copy only gives the type.
 function __dgfRuns(): boolean {
   return true;
+}
+
+// The path of a file as dgf has it: from the package's folder, with forward slashes.
+function __dgfPath(root: string, file: string): string {
+  const path = file.split(String.fromCharCode(92)).join("/");
+  return path.toLowerCase().startsWith(root.toLowerCase() + "/") ? path.slice(root.length + 1) : path;
 }
 
 // Notes once that the planned mutant took effect in its test, and stops it when the test
@@ -81,5 +88,7 @@ function __dgfLoad(g: any): any {
   // dog-food's own runner has given this process its mutant.
   const own = env.DGF_ALONE ? g.__dgfAlone : env.DGF_MUTANT;
   const active = own === undefined ? -1 : Number(own);
-  return { active, plan, limits, reach, hits, seen: new Map<string, number>(), on: new Set<string>(), activated: env.DGF_ACTIVATED, fs };
+  // Tests of these names are known by their file as well.
+  const shared: any = env.DGF_SHARED && fs ? JSON.parse(String(fs.readFileSync(env.DGF_SHARED, "utf8"))) : { root: "", names: [] };
+  return { root: shared.root, shared: new Set<string>(shared.names), active, plan, limits, reach, hits, seen: new Map<string, number>(), on: new Set<string>(), activated: env.DGF_ACTIVATED, fs };
 }

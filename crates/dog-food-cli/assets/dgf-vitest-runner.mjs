@@ -16,6 +16,10 @@
 // mutant on too, nothing is said but "whole" and the test, and dgf has its file
 // run whole from then on: the files in DGF_WHOLE, a line each.
 //
+// A test is known by its name, and by "file > name" where tests of other files
+// have that name too: DGF_SHARED is a JSON file with those names and the folder
+// the files are in.
+//
 // With DGF_ALONE it runs mutants alone, many in one run: "file<TAB>id" lines,
 // one for each load of a test file, which takes the first line nobody took (a
 // folder in DGF_ALONE_TAKEN) and has that mutant on from the start.
@@ -44,7 +48,17 @@ for (const line of (control.DGF_ATTEMPTS ? readFileSync(control.DGF_ATTEMPTS, 'u
   queues.get(test).push({ id, limit });
 }
 
-const slashes = (path) => path.split(String.fromCharCode(92)).join('/').toLowerCase();
+const forward = (path) => path.split(String.fromCharCode(92)).join('/');
+const slashes = (path) => forward(path).toLowerCase();
+const shared = control.DGF_SHARED ? JSON.parse(readFileSync(control.DGF_SHARED, 'utf8')) : { root: '', names: [] };
+const sharedNames = new Set(shared.names);
+
+// The path of a test file as dgf has it.
+function inPackage(path) {
+  const inside = slashes(path).startsWith(`${shared.root.toLowerCase()}/`);
+  return inside ? forward(path).slice(shared.root.length + 1) : forward(path);
+}
+
 const whole = (control.DGF_WHOLE ?? '').split('\n').filter(Boolean).map((file) => `/${slashes(file)}`);
 
 // The tests of a file or a suite, those of the suites in it too.
@@ -71,13 +85,14 @@ function runOnly(file, wanted) {
   return true;
 }
 
-// The name Vitest gives the running test.
+// What dgf knows a test as.
 function nameOf(test) {
   const names = [test.name];
   for (let suite = test.suite; suite; suite = suite.suite) {
     if (suite.name) names.unshift(suite.name);
   }
-  return names.join(' > ');
+  const name = names.join(' > ');
+  return sharedNames.has(name) ? `${inPackage(test.file.filepath)} > ${name}` : name;
 }
 
 // Vitest compares its count with `test.repeats` before every attempt, when the

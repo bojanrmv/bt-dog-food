@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::names::Names;
 use super::sandbox::{site_lines, FileMutants};
 use super::TestRun;
 use crate::discover::absolute;
@@ -503,6 +504,22 @@ impl Hits {
             }
         }
         hits
+    }
+
+    /// Has the tests that share a name each count what was noted under it.
+    pub fn split(&mut self, names: &Names) {
+        let shared: Vec<((String, usize), u64)> = self
+            .0
+            .iter()
+            .flat_map(|((name, id), hits)| {
+                let tests = names.tests_called(name);
+                tests.map(|test| ((test.clone(), *id), *hits))
+            })
+            .collect();
+        for (key, hits) in shared {
+            let most = self.0.entry(key).or_default();
+            *most = hits.max(*most);
+        }
     }
 
     /// How often `test` may reach mutant `id` before it counts as endless.

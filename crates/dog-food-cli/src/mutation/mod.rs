@@ -23,6 +23,7 @@ mod evidence;
 mod exec;
 mod keep;
 pub mod log;
+mod names;
 mod node;
 pub mod priority;
 pub mod projects;
