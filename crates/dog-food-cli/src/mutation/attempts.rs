@@ -25,6 +25,38 @@ pub fn one_more(test: &str, reach: &Reach) -> Duration {
     (reach.times.get(test).copied().unwrap_or_default() + NOTING) * 2
 }
 
+/// How much a run may hold.
+#[derive(Debug, Clone, Copy)]
+pub struct Room {
+    /// The most tests, whatever they take.
+    pub tests: usize,
+    /// How many processes its test files spread over, where they do: it may
+    /// then take that many times as long as one, and its tests are measured by
+    /// their time.
+    pub processes: Option<u32>,
+}
+
+impl Room {
+    /// Whether `pack` has room for `tests`, leaving out their repeats.
+    pub fn holds(&self, pack: &Pack, tests: &BTreeSet<String>, reach: &Reach) -> bool {
+        let more = pack.more_work(tests, reach);
+        pack.used.len() + tests.len() <= self.tests
+            && (more.is_zero()
+                || self
+                    .processes
+                    .is_none_or(|n| pack.work + more <= MOST_TIME * n))
+    }
+
+    /// Whether the repeats of `pack`, and `more` in their test files, stay short.
+    fn repeats(&self, pack: &Pack, more: &HashMap<&str, Duration>) -> bool {
+        let all: Duration = more.values().sum();
+        pack.repeats + all <= MOST_TIME * self.processes.unwrap_or(1)
+            && more.iter().all(|(home, more)| {
+                pack.homes.get(*home).copied().unwrap_or_default() + *more <= MOST_TIME
+            })
+    }
+}
+
 /// Whether `pack` may also try a mutant on `tests`, where it already tries
 /// others on some of them. Tests that leak state (`single`) take one mutant.
 pub fn fits(
@@ -32,10 +64,14 @@ pub fn fits(
     tests: &BTreeSet<String>,
     reach: &Reach,
     single: &BTreeSet<String>,
+    room: Room,
 ) -> bool {
     let shared = || tests.iter().filter(|t| pack.used.contains_key(*t));
-    let more: Duration = shared().map(|t| one_more(t, reach)).sum();
-    pack.repeats + more <= MOST_TIME
+    let mut more: HashMap<&str, Duration> = HashMap::new();
+    for test in shared() {
+        *more.entry(home_of(test, reach)).or_default() += one_more(test, reach);
+    }
+    room.repeats(pack, &more)
         && shared().all(|test| {
             let mutants = pack.used[test] + 1;
             !single.contains(test)
@@ -43,6 +79,11 @@ pub fn fits(
                 && mutants <= MOST_PER_TEST
                 && one_more(test, reach) * mutants as u32 <= MOST_TIME_PER_TEST
         })
+}
+
+/// The test file of `test`, or nothing where that is not known.
+pub fn home_of<'r>(test: &str, reach: &'r Reach) -> &'r str {
+    reach.home.get(test).map_or("", String::as_str)
 }
 
 /// What came of each mutant on each test.

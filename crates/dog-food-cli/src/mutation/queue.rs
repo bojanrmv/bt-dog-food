@@ -21,6 +21,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::attempts::Room;
 use super::keep::Keep;
 use super::worker::Quiet;
 use super::{
@@ -107,6 +108,8 @@ struct Queue<'a> {
     /// The mutants that passed their first test there.
     shared: BTreeSet<usize>,
     left: Packed,
+    /// How much a pack may hold.
+    room: Room,
 }
 
 /// Runs the reached mutants in packs until each is killed, has passed every
@@ -145,6 +148,7 @@ pub fn run(
         shares: alone.is_some(),
         shared: BTreeSet::new(),
         single: alone.unwrap_or_default(),
+        room: room(engine, options.jobs),
         left: Packed {
             solo: outside.into_iter().collect(),
             ..Packed::default()
@@ -156,6 +160,20 @@ pub fn run(
     result.test_runs += started;
     result.retries += again;
     Ok(left)
+}
+
+/// Test files run side by side where tests repeat, in `jobs` processes.
+fn room(engine: &dyn Engine, jobs: usize) -> Room {
+    match engine.repeats_tests() {
+        true => Room {
+            tests: usize::MAX,
+            processes: Some(jobs.max(1) as u32),
+        },
+        false => Room {
+            tests: PACK_TESTS,
+            processes: None,
+        },
+    }
 }
 
 impl Running {
@@ -292,7 +310,7 @@ impl Queue<'_> {
             mutants.iter().partition(|id| next.contains_key(id));
         let repeats = share || self.engine.repeats_tests();
         let repeating = repeats.then_some(&self.single);
-        let packs = pack(&more, &next, self.reach, PACK_TESTS, repeating);
+        let packs = pack(&more, &next, self.reach, self.room, repeating);
         if !more.is_empty() {
             let turns = if share {
                 ", taking turns in slow fixtures"
@@ -489,6 +507,7 @@ mod tests {
             shares: false,
             shared: BTreeSet::new(),
             single: BTreeSet::new(),
+            room: room(&fake, 1),
             left: Packed::default(),
         })
     }

@@ -7,6 +7,7 @@ What each version changed for people who use `dgf`. A version is not released wi
 Faster:
 
 - `dgf mutate --run` with Vitest 3 or later, and with Angular's `ng test`: a run takes only the tests it is for, where it ran every test of their files. A slow test no longer costs its time again for each group of mutants another test of its file covers. A test that needs an earlier one of its file is noticed, and that file runs whole. How long a test file takes to load is measured now, so time limits fit better.
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`, on large test suites: the extra test runners start with one test file, where each ran every test first and was given up for good when that took over ten minutes. A run holds as many tests as its processes can do in 10 s each, where it was at most 200, so there are fewer runs.
 
 Changed:
 

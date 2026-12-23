@@ -538,6 +538,21 @@ pub struct Pack {
     used: HashMap<String, usize>,
     /// How long the repeats of tests that carry several take.
     repeats: Duration,
+    /// The same for each test file.
+    homes: HashMap<String, Duration>,
+    /// How long its tests take once each, with the loading of their files.
+    work: Duration,
+}
+
+impl Pack {
+    /// What `tests` add to `work`.
+    fn more_work(&self, tests: &BTreeSet<String>, reach: &Reach) -> Duration {
+        let new = || tests.iter().filter(|t| !self.used.contains_key(*t));
+        let homes: BTreeSet<&str> = new().map(|t| attempts::home_of(t, reach)).collect();
+        let loads = homes.into_iter().filter(|h| !self.homes.contains_key(*h));
+        let loads: Duration = loads.filter_map(|h| reach.startup.get(h)).sum();
+        loads + new().filter_map(|t| reach.times.get(t)).sum::<Duration>()
+    }
 }
 
 /// Result of one test run.
@@ -2502,7 +2517,7 @@ fn pack(
     mutants: &[usize],
     planned: &HashMap<usize, BTreeSet<String>>,
     reach: &Reach,
-    max_tests: usize,
+    room: attempts::Room,
     repeating: Option<&BTreeSet<String>>,
 ) -> Vec<Pack> {
     let mut ordered = mutants.to_vec();
@@ -2511,9 +2526,9 @@ fn pack(
     for id in ordered {
         let tests = &planned[&id];
         let fits = |p: &&mut Pack| {
-            p.used.len() + tests.len() <= max_tests
+            room.holds(p, tests, reach)
                 && match repeating {
-                    Some(single) => attempts::fits(p, tests, reach, single),
+                    Some(single) => attempts::fits(p, tests, reach, single, room),
                     None => tests.iter().all(|t| !p.used.contains_key(t)),
                 }
                 && keeps_leaks_out(p, tests, reach)
@@ -2549,11 +2564,15 @@ fn keeps_leaks_out(pack: &Pack, tests: &BTreeSet<String>, reach: &Reach) -> bool
 
 fn place(pack: &mut Pack, id: usize, tests: &BTreeSet<String>, reach: &Reach) {
     pack.mutants.push(id);
+    pack.work += pack.more_work(tests, reach);
     for test in tests {
+        let home = attempts::home_of(test, reach).to_string();
+        let home = pack.homes.entry(home).or_default();
         let mutants = pack.used.entry(test.clone()).or_default();
         *mutants += 1;
         if *mutants > 1 {
             pack.repeats += attempts::one_more(test, reach);
+            *home += attempts::one_more(test, reach);
         }
         pack.plan.push((test.clone(), id));
     }
@@ -2668,7 +2687,11 @@ mod tests {
     ) -> (Vec<Pack>, Vec<usize>) {
         let (alone, packed): (Vec<usize>, Vec<usize>) =
             mutants.iter().partition(|id| reach.outside.contains(id));
-        let packs = super::pack(&packed, &reach.by_mutant, reach, max_tests, repeating);
+        let room = attempts::Room {
+            tests: max_tests,
+            processes: None,
+        };
+        let packs = super::pack(&packed, &reach.by_mutant, reach, room, repeating);
         (packs, alone)
     }
 
@@ -3634,6 +3657,50 @@ mod tests {
         reach.times.insert("A".into(), Duration::from_secs(3));
         assert_eq!(count(&reach, &[]), 3, "a slow test gains nothing");
         assert_eq!(pack(&ids, &reach, 100, None).0.len(), 3);
+    }
+
+    #[test]
+    fn a_pack_is_as_long_as_the_processes_its_files_spread_over_allow() {
+        // 30 test files with ten tests of 100 ms, each with a mutant of its own.
+        let tests: Vec<String> = (0..300).map(|n| format!("{} > {n}", n / 10)).collect();
+        let names: Vec<[&str; 1]> = tests.iter().map(|t| [t.as_str()]).collect();
+        let entries: Vec<(usize, &[&str])> =
+            names.iter().enumerate().map(|(n, t)| (n, &t[..])).collect();
+        let mut reach = reach(&entries);
+        for (n, test) in tests.iter().enumerate() {
+            reach.home.insert(test.clone(), format!("{}.ts", n / 10));
+            reach.times.insert(test.clone(), Duration::from_millis(100));
+        }
+        let ids: Vec<usize> = (0..300).collect();
+        let packs = |reach: &Reach, ids: &[usize], processes| {
+            let room = attempts::Room {
+                tests: usize::MAX,
+                processes: Some(processes),
+            };
+            super::pack(ids, &reach.by_mutant, reach, room, Some(&set(&[]))).len()
+        };
+        assert_eq!(packs(&reach, &ids, 3), 1, "30 s in 3 processes");
+        assert_eq!(packs(&reach, &ids, 1), 3);
+        // Loading the files counts.
+        for n in 0..30 {
+            reach
+                .startup
+                .insert(format!("{n}.ts"), Duration::from_secs(1));
+        }
+        assert_eq!(packs(&reach, &ids, 3), 2);
+        // The repeats of one file run one after the other, however many processes.
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            let test = format!("one > {n}");
+            reach.home.insert(test.clone(), "one.ts".into());
+            reach.times.insert(test.clone(), Duration::from_millis(900));
+            for id in [300 + n, 400 + n] {
+                reach.by_mutant.insert(id, [test.clone()].into());
+                ids.push(id);
+            }
+        }
+        assert_eq!(packs(&reach, &ids[..10], 8), 1, "9 s of repeats");
+        assert_eq!(packs(&reach, &ids, 8), 2, "10.8 s of repeats");
     }
 
     #[test]
