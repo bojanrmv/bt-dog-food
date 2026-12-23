@@ -2013,6 +2013,7 @@ fn test_mutants(
     let Packed {
         mut solo,
         mut fresh,
+        stuck,
         survivors,
         tried,
     } = if options.no_mix {
@@ -2037,8 +2038,15 @@ fn test_mutants(
     // effect) runs once more in a fresh process, with the mutant on from
     // the start, which is final.
     let mut again = Vec::new();
-    let solo: Vec<usize> = solo.into_iter().collect();
-    runner.solos(&solo, &fresh, |id, run, tag| {
+    let solo: Vec<Solo> = solo
+        .into_iter()
+        .map(|id| Solo {
+            id,
+            fresh: fresh.contains(&id),
+            stuck: stuck.contains(&id),
+        })
+        .collect();
+    runner.solos(&solo, |id, run, tag| {
         again.extend(solo_done(
             engine,
             id,
@@ -2050,8 +2058,8 @@ fn test_mutants(
         ));
         keep(result, &killers);
     });
-    let all: BTreeSet<usize> = again.iter().copied().collect();
-    runner.solos(&again, &all, |id, run, tag| {
+    let again: Vec<Solo> = again.into_iter().map(Solo::fresh).collect();
+    runner.solos(&again, |id, run, tag| {
         solo_done(engine, id, run, &tag, reach, result, &mut killers);
         keep(result, &killers);
     });
@@ -2356,6 +2364,26 @@ fn reaching_files(reach: &Reach, mutant: usize) -> BTreeSet<String> {
         .collect()
 }
 
+/// A mutant that runs alone.
+#[derive(Debug, Clone, Copy)]
+struct Solo {
+    id: usize,
+    /// In a new process with the mutant on from the start.
+    fresh: bool,
+    /// Its test did not end in a pack, with a processor free all along.
+    stuck: bool,
+}
+
+impl Solo {
+    fn fresh(id: usize) -> Solo {
+        Solo {
+            id,
+            fresh: true,
+            stuck: false,
+        }
+    }
+}
+
 /// Runs packs and solo runs in parallel, within the budget.
 struct Runner<'a> {
     engine: &'a dyn Engine,
@@ -2402,9 +2430,9 @@ impl<'a> Runner<'a> {
         )
     }
 
-    /// The solo run of `id` and the tag of its last attempt; a `fresh` one is
-    /// in a new process with the mutant on from the start.
-    fn solo(&self, id: usize, fresh: bool) -> (Result<Ran<SoloRun>, String>, String) {
+    /// A mutant's solo run and the tag of its last attempt.
+    fn solo(&self, solo: Solo) -> (Result<Ran<SoloRun>, String>, String) {
+        let Solo { id, fresh, stuck } = solo;
         let tests = (!self.reach.outside.contains(&id))
             .then(|| self.reach.by_mutant.get(&id))
             .flatten();
@@ -2417,25 +2445,23 @@ impl<'a> Runner<'a> {
             )
         };
         let tag = format!("s{id}{}", if fresh { "-fresh" } else { "" });
-        self.confirmed(limit, tag, solo)
+        self.confirmed(limit, tag, stuck, solo)
     }
 
-    /// Each mutant's solo run, told to `done` as it ends; the mutants in
-    /// `fresh` run in a new process.
+    /// Each of the solo runs, told to `done` as it ends.
     fn solos(
         &self,
-        ids: &[usize],
-        fresh: &BTreeSet<usize>,
+        solos: &[Solo],
         mut done: impl FnMut(usize, Result<Ran<SoloRun>, String>, String),
     ) {
         let (sender, runs) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 self.pool.install(|| {
-                    ids.par_iter().for_each_with(sender, |sender, &id| {
-                        let (run, tag) = self.solo(id, fresh.contains(&id));
+                    solos.par_iter().for_each_with(sender, |sender, &solo| {
+                        let (run, tag) = self.solo(solo);
                         // Nobody listens any more only when the receiver panicked.
-                        let _ = sender.send((id, run, tag));
+                        let _ = sender.send((solo.id, run, tag));
                     });
                 });
             });
@@ -2449,26 +2475,26 @@ impl<'a> Runner<'a> {
     /// runs, not endless ones: a timeout counts only when a run with four
     /// times the time (and at least 30 s more) also times out. (A run's
     /// processor time cannot tell the two apart: parallel tests, JIT and GC
-    /// use processor time on many threads.) Not for a run that had a
-    /// processor free for longer than its tests take: no machine held that
-    /// one back. When one was free for a part of that, the machine may be
-    /// quieter by now: the same limit again can settle it.
+    /// use processor time on many threads.) A run that had a processor free
+    /// for longer than its tests take was not held back by the machine: the
+    /// same limit once more settles it, as a file, a lock or a database may
+    /// have been slow just then. Not when the mutant was `stuck` in a pack
+    /// before: this was the second time. When a processor was free for a
+    /// part of that, the machine may be quieter by now: the same limit again
+    /// can settle that too.
     fn confirmed(
         &self,
         limit: Duration,
         mut tag: String,
+        mut stuck: bool,
         solo: impl Fn(Duration, &str) -> Result<Ran<SoloRun>, String>,
     ) -> (Result<Ran<SoloRun>, String>, String) {
         let mut run = solo(limit, &tag);
         let longer = (limit * 4).max(limit + Duration::from_secs(30));
         for (more, name) in [(limit, "-again"), (longer, "-longer")] {
-            let free = match &run {
-                Ok(Ran::Done((TestRun::TimedOut, r))) => r.free,
-                _ => break,
-            };
-            if self.timeouts.is_endless(limit, free) {
+            let Some(free) = self.unsettled(&run, limit, &mut stuck) else {
                 break;
-            }
+            };
             if free > 0 || more > limit {
                 self.again
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2477,6 +2503,23 @@ impl<'a> Runner<'a> {
             }
         }
         (run, tag)
+    }
+
+    /// For a run that timed out and does not settle it: for how much of it, in
+    /// percent, a processor was free. The second time the machine cannot be
+    /// the reason (`stuck` the first time) settles it.
+    fn unsettled(
+        &self,
+        run: &Result<Ran<SoloRun>, String>,
+        limit: Duration,
+        stuck: &mut bool,
+    ) -> Option<u8> {
+        let Ok(Ran::Done((TestRun::TimedOut, results))) = run else {
+            return None;
+        };
+        let endless = self.timeouts.is_endless(limit, results.free);
+        let before = std::mem::replace(stuck, *stuck || endless);
+        (!(before && endless)).then_some(results.free)
     }
 
     /// Starts `run` only while there is budget left, and drops its result
@@ -3145,8 +3188,8 @@ mod tests {
     }
 
     #[test]
-    fn a_timeout_is_run_again_with_more_time_unless_nothing_slowed_it() {
-        for (free, runs) in [(100, 1), (0, 2), (10, 3)] {
+    fn a_timeout_counts_once_a_second_run_timed_out_too() {
+        for (free, runs) in [(100, 2), (0, 2), (10, 3)] {
             let fake = Fake {
                 pack: Box::new(|_| Ok(None)),
                 solo: Box::new(move |_| {
@@ -3169,6 +3212,66 @@ mod tests {
             assert_eq!(result.outcomes[&4], Outcome::Timeout);
             assert_eq!(result.retries, runs - 1);
         }
+    }
+
+    #[test]
+    fn a_mutant_stuck_in_a_pack_needs_one_more_timeout() {
+        // With no processor free, or in a fresh process that may only have
+        // been slow to start, the longer run still has to agree.
+        for (free, runs) in [(100, 1), (0, 2), (10, 3)] {
+            let fake = Fake {
+                pack: Box::new(|_| Ok(None)),
+                solo: Box::new(move |_| {
+                    let results = TestResults {
+                        free,
+                        ..TestResults::default()
+                    };
+                    Ok((TestRun::TimedOut, results))
+                }),
+                calls: std::sync::Mutex::new(Vec::new()),
+                stateful: Vec::new(),
+            };
+            let reach = timed_reach(&[(4, &["A"])]);
+            let options = options(std::path::Path::new("."));
+            let runner = Runner::new(&fake, &reach, &options).unwrap();
+            let solo = Solo {
+                id: 4,
+                fresh: false,
+                stuck: true,
+            };
+            let (run, _) = runner.solo(solo);
+            assert!(matches!(run, Ok(Ran::Done((TestRun::TimedOut, _)))));
+            assert_eq!(runner.finish(), (runs, runs - 1));
+        }
+    }
+
+    #[test]
+    fn a_mutant_that_was_slow_once_is_not_a_timeout() {
+        let slow = std::sync::atomic::AtomicBool::new(true);
+        let fake = Fake {
+            pack: Box::new(|_| Ok(None)),
+            solo: Box::new(move |_| {
+                let first = slow.swap(false, std::sync::atomic::Ordering::Relaxed);
+                let results = TestResults {
+                    free: 100,
+                    ..passed(&["A"])
+                };
+                let status = if first {
+                    TestRun::TimedOut
+                } else {
+                    TestRun::Passed
+                };
+                Ok((status, results))
+            }),
+            calls: std::sync::Mutex::new(Vec::new()),
+            stateful: Vec::new(),
+        };
+        let reach = timed_reach(&[(4, &["A"])]);
+        let options = options(std::path::Path::new("."));
+        let mut result = RunResult::default();
+        test_mutants(&fake, &[4], &reach, &options, &mut result, &mut |_, _| {}).unwrap();
+        assert_eq!(result.outcomes[&4], Outcome::Survived);
+        assert_eq!(result.retries, 1);
     }
 
     #[test]

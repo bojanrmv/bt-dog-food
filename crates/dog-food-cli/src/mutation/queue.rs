@@ -27,7 +27,7 @@ use super::worker::Quiet;
 use super::{
     most_cut_short, next_tests, pack, pack_verdict, progress, resolve, settle_survivors, solo_done,
     Engine, Killers, Options, Pack, PackRun, PackVerdict, Ran, Reach, Resolved, RunResult, Runner,
-    SoloRun, TestResults, PACK_TESTS,
+    Solo, SoloRun, TestResults, PACK_TESTS,
 };
 
 /// A test that takes this much longer than twice its normal time may never end.
@@ -44,6 +44,8 @@ const STUCK: Duration = Duration::from_secs(2);
 pub struct Packed {
     pub solo: BTreeSet<usize>,
     pub fresh: BTreeSet<usize>,
+    /// Those whose test did not end in a pack, with a processor free all along.
+    pub stuck: BTreeSet<usize>,
     pub survivors: Vec<usize>,
     pub tried: HashMap<usize, BTreeSet<String>>,
 }
@@ -51,8 +53,7 @@ pub struct Packed {
 /// What takes a place.
 enum Job {
     Pack(Pack, Arc<AtomicBool>),
-    /// A mutant alone, in a fresh process or not.
-    Alone(usize, bool),
+    Alone(Solo),
 }
 
 /// What the runs tell the queue, with their place.
@@ -177,6 +178,15 @@ fn room(engine: &dyn Engine, jobs: usize) -> Room {
 }
 
 impl Running {
+    /// The mutants whose test runs now.
+    fn stuck(&self) -> Vec<usize> {
+        let runs = |id: &usize| {
+            let mut tests = self.tests[id].iter();
+            tests.any(|test| self.seen.stopped_in(test, *id))
+        };
+        self.mutants.iter().copied().filter(runs).collect()
+    }
+
     /// Takes out the mutants whose tests passed and, when the running test is
     /// `late`, those whose tests come after it.
     fn leave(&mut self, late: bool, found: &mut Resolved) {
@@ -275,7 +285,11 @@ impl Queue<'_> {
         self.left.solo.remove(&id);
         self.left.survivors.retain(|survivor| *survivor != id);
         let fresh = self.left.fresh.remove(&id) || self.engine.keeps_state(id);
-        Job::Alone(id, fresh)
+        Job::Alone(Solo {
+            id,
+            fresh,
+            stuck: self.left.stuck.contains(&id),
+        })
     }
 
     /// Packs the mutants that are ready with their next tests. One with no
@@ -345,6 +359,7 @@ impl Queue<'_> {
             debug!("packs", "p{place}: stuck, stopped before its time limit");
             running.wanted.store(false, Ordering::Relaxed);
             let seen = running.seen.clone();
+            self.left.stuck.extend(running.stuck());
             self.settle(place, Ok(Ran::Done(Some(seen))));
             return;
         }
@@ -446,13 +461,13 @@ fn run_job(runner: &Runner, place: usize, job: Job, news: &Sender<News>) -> News
             });
             News::Pack(place, run)
         }
-        Job::Alone(id, fresh) => {
-            let (run, tag) = runner.solo(id, fresh);
+        Job::Alone(solo) => {
+            let (run, tag) = runner.solo(solo);
             News::Alone(
                 place,
                 Alone {
-                    id,
-                    fresh,
+                    id: solo.id,
+                    fresh: solo.fresh,
                     run,
                     tag,
                 },
@@ -577,6 +592,14 @@ mod tests {
         assert_eq!(hears(&results, quiet(40)), None);
         // Mutant 2 runs alone; the others go on.
         assert_eq!(hears(&results, quiet(80)), Some((vec![1, 3, 4], vec![2])));
+        with_pack(|queue| {
+            queue.hear(0, results.clone(), quiet(80));
+            assert_eq!(queue.left.stuck, BTreeSet::from([2]));
+            let Job::Alone(solo) = queue.run_alone(2) else {
+                panic!("a pack");
+            };
+            assert!(solo.stuck, "one more run that does not end is enough");
+        });
         // In the kill check, no test is stuck.
         results.checking = std::mem::take(&mut results.running);
         assert_eq!(hears(&results, quiet(100)), None);

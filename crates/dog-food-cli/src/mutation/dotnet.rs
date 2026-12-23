@@ -74,6 +74,8 @@ pub struct Dotnet {
     /// Test project → how much longer a run takes in a new worker than in
     /// a warm one (starting, finding the tests, loading and compiling).
     warmup: Mutex<HashMap<String, Duration>>,
+    /// Test project → its quickest test, which warms a new worker up.
+    quickest: OnceLock<HashMap<String, String>>,
     /// Mutant → the assembly (project file name) it is compiled into.
     owners: HashMap<usize, String>,
     /// The mutants in members that use a static which changes while tests run.
@@ -160,6 +162,7 @@ impl Dotnet {
             targets: OnceLock::new(),
             retired: Mutex::new(HashMap::new()),
             warmup: Mutex::new(HashMap::new()),
+            quickest: OnceLock::new(),
             owners: owners(sandbox, files),
             stateful: files.par_iter().flat_map_iter(stateful).collect(),
             fills: Fills::of(files),
@@ -240,7 +243,7 @@ impl Dotnet {
         index: usize,
     ) -> Result<(TestRun, Results), String> {
         let pool = &self.workers;
-        let mut worker = match ask {
+        let worker = match ask {
             Ask::Fresh(mutant, _) => {
                 match pool.start(target, &[("DGF_MUTANT", mutant.to_string())]) {
                     Ok(worker) => worker,
@@ -262,6 +265,7 @@ impl Dotnet {
                 project, target, worker, filter, reached, limit, folder, index,
             );
         }
+        let mut worker = self.warmed_up(project, target, worker, ask, folder, index)?;
         let check = self.checks(&project.assembly);
         let request = request_for(ask, &project.assembly, filter, folder, index, check)?;
         let limit = if worker.warm {
@@ -277,6 +281,36 @@ impl Dotnet {
         });
         let fresh = matches!(ask, Ask::Fresh(..));
         Ok(self.finish(project, target, worker, reply, fresh, ask, folder, index))
+    }
+
+    /// `worker` after a test without a mutant, for a planned run in a new one. How long a new process takes
+    /// to start is known less well than how long tests take: a mutant whose
+    /// test ran while it did would look stuck. One that does not get through
+    /// that test makes way for another.
+    fn warmed_up(
+        &self,
+        project: &Project,
+        target: &Target,
+        mut worker: Worker,
+        ask: Ask,
+        folder: &Path,
+        index: usize,
+    ) -> Result<Worker, String> {
+        let cold = matches!(ask, Ask::Plan(..)) && !worker.warm;
+        let quickest = self.quickest.get().filter(|_| cold);
+        let Some(test) = quickest.and_then(|q| q.get(&project.assembly)) else {
+            return Ok(worker);
+        };
+        let names = folder.join(format!("warm-{index}.txt"));
+        write_file(&names, test)?;
+        let limit = Duration::from_secs(30) + self.warmup_of(&project.assembly) * 4;
+        match worker.request(&format!("kill\t{}", names.display()), limit) {
+            Reply::Done(_) => Ok(worker),
+            Reply::TimedOut { .. } | Reply::Crashed(_) => {
+                worker.stop();
+                self.workers.take(target)
+            }
+        }
     }
 
     /// What a planned run reported while it still runs.
@@ -1068,6 +1102,7 @@ impl Engine for Dotnet {
         // The next first run is shared out by all a class takes; a mutant's
         // tests are chosen by what each takes alone.
         reach.times.extend(results.own);
+        let _ = self.quickest.set(quickest_tests(&reach));
         Ok(Some(reach))
     }
 
@@ -1786,6 +1821,26 @@ fn xunit_one_at_a_time(dll: &Path) {
     settings["parallelizeTestCollections"] = serde_json::json!(false);
     settings["maxParallelThreads"] = serde_json::json!(1);
     let _ = std::fs::write(&file, settings.to_string());
+}
+
+/// Each test project's quickest test that passes, fixtures included.
+fn quickest_tests(reach: &Reach) -> HashMap<String, String> {
+    let mut quickest: HashMap<String, (Duration, &String)> = HashMap::new();
+    for (test, home) in &reach.home {
+        let Some(time) = reach.times.get(test) else {
+            continue;
+        };
+        if reach.failing.contains(test) {
+            continue;
+        }
+        let cost = (*time + reach.fixtures_of(&[test]), test);
+        let best = quickest.entry(home.clone()).or_insert(cost);
+        *best = (*best).min(cost);
+    }
+    quickest
+        .into_iter()
+        .map(|(home, (_, test))| (home, test.clone()))
+        .collect()
 }
 
 /// What the switches wrote next to plan `index` of the run `folder`.
@@ -2625,6 +2680,28 @@ mod tests {
         assert_eq!(reach.outside, HashSet::from([2]));
         assert_eq!(reach.by_mutant[&1].len(), 2);
         assert!(!reach.by_mutant.contains_key(&2));
+    }
+
+    #[test]
+    fn a_new_worker_warms_up_with_the_quickest_test_fixtures_included() {
+        let mut reach = Reach::default();
+        for (test, home, ms) in [
+            ("Ns.A.quick", "Ns.Tests", 2),
+            ("Ns.A.slow", "Ns.Tests", 30),
+            ("Ns.B.fixture", "Ns.Tests", 1),
+            ("Ns.B.bad", "Ns.Tests", 0),
+            ("Other.C.only", "Other.Tests", 500),
+        ] {
+            reach.home.insert(test.into(), home.into());
+            reach.times.insert(test.into(), Duration::from_millis(ms));
+        }
+        reach
+            .again
+            .insert("Ns.B.fixture".into(), Duration::from_secs(1));
+        reach.failing.insert("Ns.B.bad".into());
+        let quickest = quickest_tests(&reach);
+        assert_eq!(quickest["Ns.Tests"], "Ns.A.quick");
+        assert_eq!(quickest["Other.Tests"], "Other.C.only");
     }
 
     #[test]
