@@ -11,11 +11,17 @@
 // again with no mutant on. When it does not, the test leaks: it stops there, and
 // dgf gives its other mutants a run each.
 //
+// Only the tests with something to try run; the others of a file are skipped. A
+// test can need one of those: when its first attempt fails, and it fails with no
+// mutant on too, nothing is said but "whole" and the test, and dgf has its file
+// run whole from then on: the files in DGF_WHOLE, a line each.
+//
 // With DGF_ALONE it runs mutants alone, many in one run: "file<TAB>id" lines,
 // one for each load of a test file, which takes the first line nobody took (a
 // folder in DGF_ALONE_TAKEN) and has that mutant on from the start.
 // DGF_ALONE_SAID: "pass" or "fail", the mutant and the test, and "end", the
-// mutant and the file when the load came to its end.
+// mutant and the file when the load came to its end. DGF_ALONE_TESTS: a JSON file
+// with the tests each mutant needs; one that is not there needs all of its files.
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import * as vitest from 'vitest';
 
@@ -36,6 +42,33 @@ for (const line of (control.DGF_ATTEMPTS ? readFileSync(control.DGF_ATTEMPTS, 'u
   const test = line.slice(0, tab);
   if (!queues.has(test)) queues.set(test, []);
   queues.get(test).push({ id, limit });
+}
+
+const slashes = (path) => path.split(String.fromCharCode(92)).join('/').toLowerCase();
+const whole = (control.DGF_WHOLE ?? '').split('\n').filter(Boolean).map((file) => `/${slashes(file)}`);
+
+// The tests of a file or a suite, those of the suites in it too.
+const testsIn = (tasks) => tasks.flatMap((task) => (task.type === 'suite' ? testsIn(task.tasks) : [task]));
+
+// Skips every test that is not `wanted`, and the suites that leaves without one:
+// their hooks do not run. Returns whether it left any out. A test that repeats or
+// has to fail by itself is tried once, so nothing would show that it needs another.
+function runOnly(file, wanted) {
+  const tests = testsIn(file.tasks);
+  const asked = tests.filter((test) => wanted(nameOf(test)));
+  const never = asked.length === 0 || asked.length === tests.length;
+  if (never || whole.some((name) => slashes(file.filepath).endsWith(name))) return false;
+  if (asked.some((test) => test.repeats || test.fails)) return false;
+  const keep = new Set(asked);
+  const skip = (tasks) => {
+    for (const task of tasks) {
+      const runs = task.type === 'suite' ? testsIn(task.tasks).some((test) => keep.has(test)) : keep.has(task);
+      if (!runs) task.mode = 'skip';
+      else if (task.type === 'suite') skip(task.tasks);
+    }
+  };
+  skip(file.tasks);
+  return true;
 }
 
 // The name Vitest gives the running test.
@@ -86,26 +119,35 @@ class Attempts {
   }
 
   end(passed) {
-    const { id, suspect } = this.current;
+    const { id, suspect, first: only } = this.current;
     const first = this.first;
     this.running = this.first = false;
-    if (id === undefined) return this.checked(passed, suspect);
+    if (id === undefined) return this.checked(passed, suspect, only);
     if (passed) {
       this.note('pass', id);
       return this.take();
     }
+    this.failed(id, first);
+  }
+
+  failed(id, first) {
+    // Its first failure is the mutant's, unless a test it needs was left out.
+    if (first && this.test.file.dgfPart) return this.check(id, true);
     if (first) this.fail(id);
     this.check(first ? undefined : id);
   }
 
   // Goes on with no mutant on: was it the mutant that failed, and can the test repeat?
-  check(suspect) {
+  check(suspect, first) {
     if (suspect === undefined && this.queue.length === 0) this.take();
-    else this.current = { suspect };
+    else this.current = { suspect, first };
   }
 
-  checked(passed, suspect) {
-    if (!passed) {
+  checked(passed, suspect, first) {
+    if (!passed && first) {
+      this.note('whole');
+      this.queue = [];
+    } else if (!passed) {
       this.note('leak');
       this.queue = [];
     } else if (suspect !== undefined) this.fail(suspect);
@@ -119,6 +161,13 @@ class Attempts {
 }
 
 class Repeating extends Base {
+  onCollected(files) {
+    if (queues.size > 0) {
+      for (const file of files) file.dgfPart = runOnly(file, (name) => queues.has(name));
+    }
+    return super.onCollected?.(files);
+  }
+
   onBeforeRunTask(test) {
     const queue = queues.get(nameOf(test));
     if (queue) {
@@ -145,8 +194,6 @@ class Repeating extends Base {
   }
 }
 
-const slashes = (path) => path.split(String.fromCharCode(92)).join('/').toLowerCase();
-
 // The line of the plan this load of `path` takes: the file and the mutant.
 function take(path) {
   const lines = readFileSync(control.DGF_ALONE, 'utf8').split('\n');
@@ -170,6 +217,15 @@ class Alone extends Base {
     if (globalThis.__dgfAlone === undefined) this.load = take(file.filepath);
     globalThis.__dgfAlone = this.load?.id ?? -1;
     return super.onCollectStart?.(file);
+  }
+
+  onCollected(files) {
+    const needed = this.load && JSON.parse(readFileSync(control.DGF_ALONE_TESTS, 'utf8'))[this.load.id];
+    if (needed) {
+      const tests = new Set(needed);
+      for (const file of files) runOnly(file, (name) => tests.has(name));
+    }
+    return super.onCollected?.(files);
   }
 
   say(what, name) {

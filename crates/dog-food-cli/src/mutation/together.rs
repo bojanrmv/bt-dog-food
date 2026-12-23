@@ -87,6 +87,13 @@ impl Loads {
     }
 }
 
+/// The tests mutant `id` needs, but for one reached while modules load: any test
+/// of the files that loaded it can notice that one.
+fn needed(id: usize, reach: &Reach) -> Option<&BTreeSet<String>> {
+    let outside = reach.outside.contains(&id);
+    reach.by_mutant.get(&id).filter(|_| !outside)
+}
+
 /// A mutant to run alone with others, and the test files it needs.
 struct Alone {
     id: usize,
@@ -99,9 +106,14 @@ impl Alone {
     fn of(id: usize, engine: &dyn Engine, reach: &Reach, timeouts: &Timeouts) -> Alone {
         let files = engine.files_noticing(id, reach);
         let holds = |home: &String| files.contains(&home.replace('\\', "/"));
-        let tests = reach.home.iter().filter(|(_, home)| holds(home));
-        let tests = tests.map(|(test, _)| test.clone()).collect();
-        let time = timeouts.limit(reach, Some(&tests));
+        let time = match needed(id, reach) {
+            Some(tests) => timeouts.limit_in(reach, Some(tests), engine.whole_files().as_ref()),
+            None => {
+                let tests = reach.home.iter().filter(|(_, home)| holds(home));
+                let tests = tests.map(|(test, _)| test.clone()).collect();
+                timeouts.limit(reach, Some(&tests))
+            }
+        };
         Alone {
             id,
             time: time.saturating_sub(timeouts.extra),
@@ -283,12 +295,16 @@ fn run(runner: &Runner, group: &[Alone], others: &[(String, usize)], tag: &str) 
         .iter()
         .flat_map(|one| one.files.iter().map(|file| (file.clone(), one.id)));
     let loads: Vec<(String, usize)> = own.chain(others.iter().cloned()).collect();
+    let tests = group.iter().map(|one| one.id);
+    let tests = tests
+        .filter_map(|id| Some((id, needed(id, runner.reach)?)))
+        .collect();
     // The others take no longer than the mutants whose files they are.
     let time: Duration = group.iter().map(|one| one.time).sum();
     let limit = time * if others.is_empty() { 1 } else { 2 } + runner.timeouts.extra;
     let ran = runner.within_budget(
         limit,
-        |limit| runner.engine.load_alone(&loads, limit, tag),
+        |limit| runner.engine.load_alone(&loads, &tests, limit, tag),
         |_| false,
     );
     match ran {

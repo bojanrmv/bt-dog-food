@@ -286,7 +286,8 @@ impl Queue<'_> {
     /// returns those that have none.
     fn pack_next(&mut self, mutants: &[usize], count: usize, share: bool) -> Vec<usize> {
         let alone = share.then_some(&self.single);
-        let next = next_tests(mutants, self.reach, &self.left.tried, count, alone);
+        let homes = self.reach.cost_of_homes(self.engine.whole_files().as_ref());
+        let next = next_tests(mutants, self.reach, &self.left.tried, count, alone, &homes);
         let (more, done): (Vec<usize>, Vec<usize>) =
             mutants.iter().partition(|id| next.contains_key(id));
         let repeats = share || self.engine.repeats_tests();
