@@ -54,6 +54,61 @@ fn verdicts(report: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Leaves the package only: for tests that bring their own code.
+fn remove_sample_code(root: &Path) {
+    for file in [
+        "src/calc.ts",
+        "src/table.ts",
+        "tests/calc.test.ts",
+        "tests/table.test.ts",
+    ] {
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+}
+
+/// Tests of the same name in two files each decide their own mutants, and
+/// share runs.
+#[test]
+fn tests_of_the_same_name_are_told_apart() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-names");
+    install(root);
+    remove_sample_code(root);
+    let twins = [("left", "a - b", 2), ("right", "a / b", 3)];
+    for (name, code, result) in twins {
+        let code = format!(
+            "export const {name} = (a: number, b: number): number => {code};\n\
+            export const more{name} = (a: number): number => a + 1;\n"
+        );
+        let text = format!(
+            "import {{ expect, it }} from \"vitest\";\n\
+            import {{ {name}, more{name} }} from \"../src/{name}\";\n\
+            it(\"works\", () => expect({name}({}, {})).toBe({result}));\n\
+            it(\"runs\", () => expect(more{name}(1)).toBeTypeOf(\"number\"));\n",
+            result * 2,
+            2,
+        );
+        std::fs::write(root.join(format!("src/{name}.ts")), code).unwrap();
+        std::fs::write(root.join(format!("tests/{name}.test.ts")), text).unwrap();
+    }
+    let args = ["--min-complexity", "1", "--no-cache"];
+    let (_, many) = run(root, &args);
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    assert_eq!(verdicts(&many), verdicts(&one));
+    assert_eq!(outcome(&many, "left", 1, "- -> +"), "killed", "{many}");
+    assert_eq!(outcome(&many, "right", 1, "/ -> *"), "killed", "{many}");
+    assert_eq!(
+        outcome(&many, "moreleft", 2, "+ -> -"),
+        "survived",
+        "{many}"
+    );
+    let runs = |report: &serde_json::Value| report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs(&many) < runs(&one), "{many}");
+}
+
 /// A run leaves out the tests it is not for, and a test that needs one of
 /// those gets it: the verdicts are those of a run per mutant.
 #[test]
@@ -64,15 +119,7 @@ fn a_run_skips_the_tests_it_is_not_for() {
     }
     let root = &repository_of(SAMPLE, "vitest-planned");
     install(root);
-    // Only the code below: the rest of the sample has its own test.
-    for file in [
-        "src/calc.ts",
-        "src/table.ts",
-        "tests/calc.test.ts",
-        "tests/table.test.ts",
-    ] {
-        std::fs::remove_file(root.join(file)).unwrap();
-    }
+    remove_sample_code(root);
     let log = root.join("node_modules/slow.txt");
     let code = "let base = 0;\n\
         export const start = (value: number): void => { base = value + 1; };\n\

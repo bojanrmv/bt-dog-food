@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use super::attempts::Attempts;
 use super::exec::{self, error_location, fresh_folder, lines_of, write_plan, Located};
+use super::names::Names;
 use super::sandbox::FileMutants;
 use super::together::Loads;
 use super::types::{self, TypeCheck};
@@ -79,6 +80,8 @@ pub struct NodeTests {
     /// The test files (as in `Reach::home`) that run whole: a test in them needs
     /// another one, so the ones a run is not for cannot be left out.
     whole: Mutex<BTreeSet<String>>,
+    /// The names that several test files have a test of, from the first run.
+    names: OnceLock<Names>,
     /// The test file that takes least: all that another runner has to run first.
     quickest: OnceLock<String>,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
@@ -212,6 +215,7 @@ impl NodeTests {
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            names: OnceLock::new(),
             quickest: OnceLock::new(),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
@@ -556,7 +560,9 @@ impl NodeTests {
     ) -> Result<(TestRun, Report), String> {
         let started = Instant::now();
         let mut status = TestRun::Passed;
-        let mut merged = Report::default();
+        let mut reports = Vec::new();
+        let mut most_free = 0;
+        let env = &self.with_names(env)[..];
         let files = match self.narrowed.get() {
             Some(every) if files.is_empty() => &every.files,
             _ => files,
@@ -595,13 +601,65 @@ impl NodeTests {
                 }
             };
             status = worse(status, ran);
-            merged.merge(Report::read(&report, &self.package, self.runner));
-            merged.free = merged.free.max(free.get());
+            reports.extend(JsonReport::read(&report));
+            most_free = free.get().max(most_free);
             if status == TestRun::TimedOut {
                 break;
             }
         }
-        Ok((status, merged))
+        let report = Report {
+            free: most_free,
+            ..self.merged(reports)
+        };
+        Ok((status, report))
+    }
+
+    /// `env` with the names that several test files have, once they are known.
+    fn with_names<'e>(&self, env: &[(&'e str, String)]) -> Vec<(&'e str, String)> {
+        let mut env = env.to_vec();
+        if self.names.get().is_some_and(|names| !names.is_empty()) {
+            let file = self.names_file().to_string_lossy().into_owned();
+            env.push(("DGF_SHARED", file));
+        }
+        env
+    }
+
+    /// What the `reports` of one run say together.
+    fn merged(&self, reports: Vec<JsonReport>) -> Report {
+        let none = Names::default();
+        let names = self.names_in(&reports).unwrap_or(&none);
+        let mut merged = Report::default();
+        for report in reports {
+            merged.merge(Report::of(report, &self.package, self.runner, names));
+        }
+        merged
+    }
+
+    fn names_file(&self) -> PathBuf {
+        exec::runs_folder(&self.sandbox).join("shared-names.json")
+    }
+
+    /// The names that several test files have a test of. The first run with
+    /// tests tells: that is the one without mutants, which runs all of them.
+    fn names_in(&self, reports: &[JsonReport]) -> Option<&Names> {
+        let mut files = reports.iter().flat_map(|report| &report.files);
+        if files.all(|file| file.tests.is_empty()) {
+            return self.names.get();
+        }
+        Some(self.names.get_or_init(|| {
+            let files = reports.iter().flat_map(|report| &report.files);
+            let homes: Vec<(String, &JsonFile)> =
+                files.map(|f| (f.home(&self.package), f)).collect();
+            let tests = homes.iter().flat_map(|(home, file)| {
+                let names = file.tests.iter().flat_map(names_of);
+                names.map(|name| (name, home.as_str()))
+            });
+            let names = Names::of(tests);
+            match names.is_empty() || names.write(&self.names_file(), &self.package).is_ok() {
+                true => names,
+                false => Names::default(),
+            }
+        }))
     }
 
     /// The runs a set of test files needs: one, or with Angular one per
@@ -833,8 +891,11 @@ impl NodeTests {
             hits: exec::Hits::read(reached),
             ..Reach::default()
         };
+        let none = Names::default();
+        let names = self.names.get().unwrap_or(&none);
+        reach.hits.split(names);
         for line in lines_of(reached, "reach-") {
-            add_reach(&mut reach, &line, &self.package);
+            add_reach(&mut reach, &line, &self.package, names);
         }
         reach
     }
@@ -1642,11 +1703,20 @@ fn worse(a: TestRun, b: TestRun) -> TestRun {
     }
 }
 
+/// Whether `test` ran in another file than `file`: its name is left over from there.
+fn is_left_over(test: &str, file: &str, reach: &Reach, names: &Names) -> bool {
+    match reach.home.get(&names.known_as(test, file)) {
+        Some(home) => !file.is_empty() && home.replace('\\', "/") != file,
+        None => names.tests_called(test).next().is_some(),
+    }
+}
+
 /// One reach record, `test<TAB>id<TAB>spec file`. A mutant reached with no
 /// test running, or under the name of a test that lives in another file
 /// (a name left over from that file, while this one loads its modules),
 /// was reached outside any test: by loading `spec file`.
-fn add_reach(reach: &mut Reach, line: &str, package: &Path) {
+/// Where tests of several files have that name, `names` tells which one it is.
+fn add_reach(reach: &mut Reach, line: &str, package: &Path, names: &Names) {
     let (rest, file) = match line.trim_end().rsplit_once('\t') {
         Some((rest, file)) if rest.contains('\t') => (rest, file),
         _ => (line.trim_end(), ""),
@@ -1661,22 +1731,15 @@ fn add_reach(reach: &mut Reach, line: &str, package: &Path) {
         .strip_prefix(package)
         .map_or(file.to_string(), |p| p.to_string_lossy().into_owned())
         .replace('\\', "/");
-    let stale = !file.is_empty()
-        && reach
-            .home
-            .get(test)
-            .is_some_and(|home| home.replace('\\', "/") != file);
-    if test.is_empty() || stale {
+    let left_over = is_left_over(test, &file, reach, names);
+    let test = names.known_as(test, &file);
+    if test.is_empty() || left_over {
         reach.outside.insert(id);
         if !file.is_empty() {
             reach.outside_files.entry(id).or_default().insert(file);
         }
     } else {
-        reach
-            .by_mutant
-            .entry(id)
-            .or_default()
-            .insert(test.to_string());
+        reach.by_mutant.entry(id).or_default().insert(test);
     }
 }
 
@@ -1862,6 +1925,22 @@ impl JsonTest {
     }
 }
 
+impl JsonFile {
+    /// Its path in the package.
+    fn home(&self, package: &Path) -> String {
+        Path::new(&self.name)
+            .strip_prefix(package)
+            .map_or(self.name.clone(), |p| p.to_string_lossy().into_owned())
+    }
+}
+
+impl JsonReport {
+    fn read(path: &Path) -> Option<JsonReport> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
 impl Report {
     /// Another run's results added to these.
     fn merge(&mut self, other: Report) {
@@ -1877,18 +1956,13 @@ impl Report {
         }
     }
 
-    fn read(path: &Path, package: &Path, runner: Runner) -> Report {
-        let parsed: Option<JsonReport> = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok());
+    fn of(parsed: JsonReport, package: &Path, runner: Runner, names: &Names) -> Report {
         let mut report = Report {
-            narrowed: parsed.as_ref().and_then(|p| p.narrowed),
+            narrowed: parsed.narrowed,
             ..Report::default()
         };
-        for file in parsed.map(|p| p.files).unwrap_or_default() {
-            let home = Path::new(&file.name)
-                .strip_prefix(package)
-                .map_or(file.name.clone(), |p| p.to_string_lossy().into_owned());
+        for file in parsed.files {
+            let home = file.home(package);
             if file.tests.is_empty() && !file.message.trim().is_empty() {
                 report.first_failure.get_or_insert_with(|| {
                     let first = file.message.lines().next().unwrap_or_default().trim();
@@ -1898,16 +1972,16 @@ impl Report {
             let load = file.load.filter(|ms| *ms > 0.0);
             let load = load.map(|ms| Duration::from_secs_f64(ms / 1000.0));
             report.loads.extend(load.map(|load| (home.clone(), load)));
-            report.note_queuing(&file);
+            report.note_queuing(&file, &home, names);
             for test in file.tests.iter().filter(|t| t.finished(runner)) {
-                report.add(test, &home);
+                report.add(test, &home, names);
             }
         }
         report
     }
 
     /// Notes the tests of `file` that queue a mock's next value.
-    fn note_queuing(&mut self, file: &JsonFile) {
+    fn note_queuing(&mut self, file: &JsonFile, home: &str, names: &Names) {
         let Ok(text) = std::fs::read_to_string(&file.name) else {
             return;
         };
@@ -1919,15 +1993,17 @@ impl Report {
                 .as_ref()
                 .is_none_or(|titles| titles.contains(test.title.as_str()))
             {
-                self.queuing.extend(names_of(test));
+                let own = names_of(test).map(|name| names.known_as(&name, home));
+                self.queuing.extend(own);
             }
         }
     }
 
-    fn add(&mut self, test: &JsonTest, home: &str) {
+    fn add(&mut self, test: &JsonTest, home: &str, names: &Names) {
         let passed = test.status != "failed";
         let time = Duration::from_secs_f64(test.duration.unwrap_or(0.0).max(0.0) / 1000.0);
         for name in names_of(test) {
+            let name = names.known_as(&name, home);
             let entry = self.outcome.entry(name.clone()).or_insert(true);
             *entry = *entry && passed;
             *self.times.entry(name.clone()).or_default() += time;
@@ -1939,6 +2015,14 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Report {
+        fn read(path: &Path, package: &Path, runner: Runner) -> Report {
+            JsonReport::read(path).map_or_else(Report::default, |parsed| {
+                Report::of(parsed, package, runner, &Names::default())
+            })
+        }
+    }
 
     /// A report of tests that all live in `a.test.ts`.
     fn report_of(rows: &[(&str, bool)]) -> Report {
@@ -2062,6 +2146,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            names: OnceLock::new(),
             quickest: OnceLock::new(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
@@ -2123,6 +2208,7 @@ process.exit(1);
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            names: OnceLock::new(),
             quickest: OnceLock::new(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
@@ -2462,8 +2548,34 @@ process.exit(1);
     }
 
     #[test]
+    fn tests_of_the_same_name_reach_their_mutants_each() {
+        let package = Path::new("/sandbox/web");
+        let files = ["src/a.spec.ts", "src/b.spec.ts"];
+        let names = Names::of(files.iter().map(|file| ("draws".to_string(), *file)));
+        let mut reach = Reach::default();
+        for file in files {
+            reach
+                .home
+                .insert(names.known_as("draws", file), file.to_string());
+        }
+        for (id, file) in ["src/a.spec.ts", "src/b.spec.ts", "src/c.spec.ts"]
+            .iter()
+            .enumerate()
+        {
+            let line = format!("draws\t{id}\t/sandbox/web/{file}");
+            add_reach(&mut reach, &line, package, &names);
+        }
+        let of = |file: &str| BTreeSet::from([format!("{file} > draws")]);
+        assert_eq!(reach.by_mutant[&0], of("src/a.spec.ts"));
+        assert_eq!(reach.by_mutant[&1], of("src/b.spec.ts"));
+        // This file has no such test: the name was left over.
+        assert_eq!(reach.outside, HashSet::from([2]));
+    }
+
+    #[test]
     fn a_mutant_loaded_under_another_files_test_name_is_reached_outside_tests() {
         let package = Path::new("/sandbox/web");
+        let none = &Names::default();
         let mut reach = Reach::default();
         reach
             .home
@@ -2476,6 +2588,7 @@ process.exit(1);
             &mut reach,
             "Auth > fails\t1\t/sandbox/web/src/auth.spec.ts",
             package,
+            none,
         );
         // The routes spec loads the module while the last test name of the
         // auth spec is still set: not that test, the loading of the file.
@@ -2483,11 +2596,17 @@ process.exit(1);
             &mut reach,
             "Auth > fails\t2\t/sandbox/web/src/routes.spec.ts",
             package,
+            none,
         );
         // No test running at all.
-        add_reach(&mut reach, "\t3\t/sandbox/web/src/routes.spec.ts", package);
+        add_reach(
+            &mut reach,
+            "\t3\t/sandbox/web/src/routes.spec.ts",
+            package,
+            none,
+        );
         // A record without a file (an older helper).
-        add_reach(&mut reach, "Routes > draws\t4", package);
+        add_reach(&mut reach, "Routes > draws\t4", package, none);
         assert_eq!(
             reach.by_mutant[&1],
             BTreeSet::from(["Auth > fails".to_string()])
@@ -2511,6 +2630,7 @@ process.exit(1);
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            names: OnceLock::new(),
             quickest: OnceLock::new(),
             built: Mutex::default(),
             package: package.to_path_buf(),
@@ -2545,6 +2665,7 @@ process.exit(1);
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            names: OnceLock::new(),
             quickest: OnceLock::new(),
             built: Mutex::default(),
             package: PathBuf::from("web"),
@@ -2701,6 +2822,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            names: OnceLock::new(),
             quickest: OnceLock::new(),
             built: Mutex::default(),
             package: package.clone(),
