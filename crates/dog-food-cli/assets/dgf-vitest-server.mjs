@@ -131,6 +131,20 @@ async function narrow(vitest, mutated) {
   return [count, files(all).length];
 }
 
+// Has the first run take one test file, `file` where it is there: another
+// runner next to the first only has to be up.
+function runOne(vitest, file) {
+  if (typeof vitest.specifications?.filterTestsBySource !== 'function') return;
+  const wanted = (spec) => forward(spec.moduleId).endsWith(`/${forward(file)}`);
+  vitest.specifications.filterTestsBySource = async (specs) => [specs.find(wanted) ?? specs[0]].filter(Boolean);
+}
+
+// Chooses what the first run takes; what `narrow` returns.
+async function firstRun(vitest) {
+  if (process.env.DGF_SPARE) return runOne(vitest, process.env.DGF_SPARE);
+  return narrow(vitest, JSON.parse(process.env.DGF_MUTATED || '[]')).catch(() => undefined);
+}
+
 // Whether dgf's runner can take over from Vitest's: before Vitest 3, mocks are
 // not reset when a test repeats.
 function canRepeat({ version, projects }) {
@@ -166,7 +180,7 @@ export default class DgfServer {
     // Vitest uses half the processors when it watches.
     const jobs = Number(process.env.DGF_JOBS);
     if (jobs > 0) vitest.config.maxWorkers = jobs;
-    this.narrowed = await narrow(vitest, JSON.parse(process.env.DGF_MUTATED || '[]')).catch(() => undefined);
+    this.narrowed = await firstRun(vitest);
     this.repeats = canRepeat(vitest);
     this.shares = vitest.projects?.some(({ config }) => shared(config)) ?? false;
     say('init', ...[this.repeats, this.repeats && isolates(vitest), this.shares].map(Number));

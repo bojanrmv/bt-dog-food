@@ -5,7 +5,7 @@
 //! through the test framework's `expect` state.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +79,8 @@ pub struct NodeTests {
     /// The test files (as in `Reach::home`) that run whole: a test in them needs
     /// another one, so the ones a run is not for cannot be left out.
     whole: Mutex<BTreeSet<String>>,
+    /// The test file that takes least: all that another runner has to run first.
+    quickest: OnceLock<String>,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
 }
@@ -130,12 +132,22 @@ enum Slot {
     /// Not started; the first run, which runs every test, starts it.
     NotStarted,
     /// Not started; a run that finds the others busy starts it.
-    Spare,
+    Spare(Tries),
     Running(Warm),
     /// It could not serve: each run starts a test runner of its own.
     Cold,
 }
 
+/// What came of starting a spare so far.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tries {
+    failed: u8,
+    /// There was too little memory, and the log says so.
+    short: bool,
+}
+
+/// How often a spare may fail to start.
+const SPARE_TRIES: u8 = 3;
 /// How many mutants are worth another test runner: it takes as long to start
 /// as about ten test runs, and a run needs one for every few mutants.
 const MUTANTS_PER_RUNNER: usize = 100;
@@ -144,7 +156,7 @@ const MUTANTS_PER_RUNNER: usize = 100;
 const MOST_SPARES: usize = 2;
 /// What must be free to start another runner.
 const FREE_FOR_A_RUNNER: u64 = 3 * 1024 * 1024 * 1024;
-/// How long a spare may take to do its first run.
+/// How long a spare may take to build and to run one test file.
 const SPARE_START: Duration = Duration::from_secs(600);
 
 /// How a slot served a run.
@@ -200,6 +212,7 @@ impl NodeTests {
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            quickest: OnceLock::new(),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -338,7 +351,10 @@ impl NodeTests {
             Slot::Cold => Served::Next,
             Slot::NotStarted if !run.files.is_empty() => Served::Done(None),
             Slot::NotStarted => Served::Done(self.serve_first(slot, index, project, run, limit)),
-            Slot::Spare => self.serve_on_spare(slot, index, project, run, limit),
+            Slot::Spare(tries) => {
+                let tries = *tries;
+                self.serve_on_spare(slot, index, project, run, (limit, tries))
+            }
             Slot::Running(_) => Served::Done(run_warm(slot, name, run, limit)),
         }
     }
@@ -372,9 +388,9 @@ impl NodeTests {
         index: usize,
         project: Option<&AngularProject>,
         run: &WarmRun,
-        limit: Duration,
+        (limit, tries): (Duration, Tries),
     ) -> Served {
-        if !self.start_spare(slot, index, project) {
+        if !self.start_spare(slot, index, project, tries) {
             return Served::Next;
         }
         let name = project.map_or("", |p| p.name.as_str());
@@ -382,12 +398,27 @@ impl NodeTests {
     }
 
     /// Starts a spare, when the memory for it is free; whether it runs. A run
-    /// that cannot get one goes on with the runners there are.
-    fn start_spare(&self, slot: &mut Slot, index: usize, project: Option<&AngularProject>) -> bool {
+    /// that cannot get one goes on with the runners there are, and a later one
+    /// tries again.
+    fn start_spare(
+        &self,
+        slot: &mut Slot,
+        index: usize,
+        project: Option<&AngularProject>,
+        tries: Tries,
+    ) -> bool {
         let name = project.map_or("", |p| p.name.as_str());
         if super::log::free_memory().is_some_and(|free| free < FREE_FOR_A_RUNNER) {
-            debug!("warm", "{name}: not enough free memory for another runner");
-            *slot = Slot::Cold;
+            if !tries.short {
+                debug!(
+                    "warm",
+                    "{name}: not enough free memory for another runner yet"
+                );
+            }
+            *slot = Slot::Spare(Tries {
+                short: true,
+                ..tries
+            });
             return false;
         }
         let folder = exec::runs_folder(&self.sandbox).join(format!("spare{index}"));
@@ -408,9 +439,15 @@ impl NodeTests {
                 WarmStart::Ran(_)
             );
         if !started {
-            *slot = Slot::Cold;
+            *slot = after_failed_start(tries);
         }
         started
+    }
+
+    /// The one test file that runner `index` runs first, when it is a spare.
+    fn spare_file(&self, index: usize) -> Option<&str> {
+        let file = self.quickest.get().map_or("-", String::as_str);
+        (index > 0).then_some(file)
     }
 
     /// Starts the test runner to keep alive, which does its first run.
@@ -433,12 +470,14 @@ impl NodeTests {
                 return WarmStart::Refused;
             }
         };
-        let command = self.warm_command(&server, project);
+        let mut command = self.warm_command(&server, project);
+        command.envs(self.spare_file(index).map(|file| ("DGF_SPARE", file)));
         match Warm::start(command, &folder, self.jobs, run, limit) {
             Started::Ready(warm, status) => {
                 debug!(
                     "warm",
-                    "{name}: built and did its first run in {:.1} s; it stays alive for the mutants",
+                    "{name}: runner {} built and did its first run in {:.1} s; it stays alive for the mutants",
+                    index + 1,
                     started.elapsed().as_secs_f64()
                 );
                 if index == 0 {
@@ -464,7 +503,8 @@ impl NodeTests {
             Started::Refused(reason) => {
                 debug!(
                     "warm",
-                    "{name}: not kept alive after {:.1} s, each run starts its own: {reason}",
+                    "{name}: runner {} not kept alive after {:.1} s: {reason}",
+                    index + 1,
                     started.elapsed().as_secs_f64()
                 );
                 WarmStart::Refused
@@ -670,7 +710,7 @@ impl NodeTests {
                 *slot = if index == 0 {
                     Slot::NotStarted
                 } else {
-                    Slot::Spare
+                    Slot::Spare(Tries::default())
                 };
             }
         }
@@ -740,6 +780,9 @@ impl NodeTests {
         reached: &Path,
     ) -> Reach {
         self.remember_narrowed(&report);
+        if let Some(file) = quickest_file(&report) {
+            let _ = self.quickest.set(file.replace('\\', "/"));
+        }
         // Each name is stored twice (Vitest's and Jest's spelling).
         let tests: Duration = report.times.values().sum::<Duration>() / 2;
         let mut per_file = wall.saturating_sub(tests);
@@ -1043,6 +1086,27 @@ fn spares_for(mutants: usize, jobs: usize) -> usize {
         .min(MOST_SPARES)
 }
 
+/// What a spare that did not start is from then on.
+fn after_failed_start(tries: Tries) -> Slot {
+    let failed = tries.failed + 1;
+    match failed < SPARE_TRIES {
+        true => Slot::Spare(Tries { failed, ..tries }),
+        false => Slot::Cold,
+    }
+}
+
+/// The test file that takes least, loading it included.
+fn quickest_file(report: &Report) -> Option<&String> {
+    let mut times: BTreeMap<&String, Duration> = BTreeMap::new();
+    for (test, home) in &report.home {
+        let load = report.loads.get(home).copied().unwrap_or_default();
+        let time = report.times.get(test).copied().unwrap_or_default();
+        *times.entry(home).or_insert(load) += time;
+    }
+    let least = times.into_iter().min_by_key(|(_, time)| *time);
+    least.map(|(home, _)| home)
+}
+
 /// Places for the test runners to keep alive; Jest has none.
 fn warm_slots(
     runner: Runner,
@@ -1051,7 +1115,7 @@ fn warm_slots(
 ) -> HashMap<String, Vec<Mutex<Slot>>> {
     let slots = || {
         std::iter::once(Slot::NotStarted)
-            .chain((0..spares).map(|_| Slot::Spare))
+            .chain((0..spares).map(|_| Slot::Spare(Tries::default())))
             .map(Mutex::new)
             .collect::<Vec<_>>()
     };
@@ -1998,6 +2062,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            quickest: OnceLock::new(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Vitest,
@@ -2058,6 +2123,7 @@ process.exit(1);
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            quickest: OnceLock::new(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Jest,
@@ -2171,6 +2237,32 @@ process.exit(1);
         assert_eq!(spares_for(326, 2), 1, "no more than the jobs");
         assert_eq!(spares_for(326, 1), 0);
         assert_eq!(spares_for(5000, 16), 2, "each holds a build in memory");
+    }
+
+    #[test]
+    fn a_spare_that_does_not_start_is_tried_again_a_few_times() {
+        let mut slot = Slot::Spare(Tries::default());
+        let mut failed = 0;
+        while let Slot::Spare(tries) = slot {
+            slot = after_failed_start(tries);
+            failed += 1;
+        }
+        assert!(matches!(slot, Slot::Cold));
+        assert_eq!(failed, SPARE_TRIES);
+    }
+
+    #[test]
+    fn a_spare_runs_the_test_file_that_takes_least_first() {
+        let mut report = Report::default();
+        assert_eq!(quickest_file(&report), None);
+        for (test, home, ms) in [("a", "a.ts", 5), ("b", "b.ts", 20), ("c", "c.ts", 9)] {
+            report.home.insert(test.into(), home.into());
+            let time = Duration::from_millis(ms);
+            report.times.insert(test.into(), time);
+        }
+        let load = Duration::from_millis(30);
+        report.loads.insert("a.ts".into(), load);
+        assert_eq!(quickest_file(&report).unwrap(), "c.ts");
     }
 
     #[test]
@@ -2419,6 +2511,7 @@ process.exit(1);
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            quickest: OnceLock::new(),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -2452,6 +2545,7 @@ process.exit(1);
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            quickest: OnceLock::new(),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2607,6 +2701,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
+            quickest: OnceLock::new(),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,

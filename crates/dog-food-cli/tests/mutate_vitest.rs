@@ -111,6 +111,23 @@ fn a_run_skips_the_tests_it_is_not_for() {
     assert_eq!(outcome(&many, "area", 4, "/ -> *"), "killed", "{many}");
     assert!(many["tally"]["survived"].as_u64().unwrap() > 0, "{many}");
     assert_eq!(slow, 1, "the slow test runs without mutants only: {many}");
+
+    // Enough mutants for more runners: those do not run every test first.
+    let mut code = String::new();
+    let mut text = String::from("import { expect, it } from \"vitest\";\n");
+    for n in 0..50 {
+        code += &format!("export const f{n} = (a: number, b: number): number => a * b + {n};\n");
+        text += &format!("import {{ f{n} }} from \"../src/many\";\n");
+        text += &format!("it(\"f{n}\", () => expect(f{n}(3, 5)).toBe({}));\n", 15 + n);
+    }
+    std::fs::write(root.join("src/many.ts"), code).unwrap();
+    std::fs::write(root.join("tests/many.test.ts"), text).unwrap();
+    let (more, slow) = slow_runs(&[]);
+    for file in ["src/many.ts", "tests/many.test.ts"] {
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+    assert!(more["tally"]["killed"].as_u64().unwrap() > 90, "{more}");
+    assert_eq!(slow, 1, "{more}");
 }
 
 #[test]
