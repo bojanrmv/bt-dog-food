@@ -195,9 +195,11 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// No limit for `None`, and for 0: that switches off what dgf.toml sets.
     pub fn minutes(minutes: Option<f64>) -> Budget {
+        let limited = minutes.filter(|m| *m > 0.0);
         Budget {
-            deadline: minutes.map(|m| Instant::now() + Duration::from_secs_f64(m.max(0.0) * 60.0)),
+            deadline: limited.map(|m| Instant::now() + Duration::from_secs_f64(m * 60.0)),
         }
     }
 
@@ -4029,7 +4031,10 @@ mod tests {
         assert_eq!(none.limit(Duration::from_secs(5)), Duration::from_secs(5));
         let short = Budget::minutes(Some(0.5));
         assert!(short.limit(Duration::from_secs(3600)) <= Duration::from_secs(30));
-        assert!(Budget::minutes(Some(0.0)).spent());
+        let hour = Duration::from_secs(3600);
+        assert!(Budget::minutes(Some(1e-9)).spent());
+        assert!(!Budget::minutes(Some(0.0)).spent(), "0 is no limit");
+        assert_eq!(Budget::minutes(Some(0.0)).limit(hour), hour);
     }
 
     #[test]
