@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 use keep::{Keep, Keeper};
 use queue::Packed;
-use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::config::SandboxMode;
@@ -144,6 +143,15 @@ impl Timeouts {
     /// of their tests count, not only `tests`.
     fn limit(&self, reach: &Reach, tests: Option<&BTreeSet<String>>) -> Duration {
         self.limit_in(reach, tests, None)
+    }
+
+    /// The limit for a run of mutant `id` alone. One that code outside any
+    /// test reaches may need every test.
+    fn limit_alone(&self, reach: &Reach, id: usize) -> Duration {
+        let tests = (!reach.outside.contains(&id))
+            .then(|| reach.by_mutant.get(&id))
+            .flatten();
+        self.limit(reach, tests)
     }
 
     /// As `limit`, where only the homes in `whole` run every test (all of them
@@ -2044,7 +2052,7 @@ fn test_mutants(
     keep(result, &killers);
     solo.retain(|id| !decided.contains(id));
     fresh.extend(solo.iter().filter(|id| engine.keeps_state(**id)));
-    let runner = Runner::new(engine, reach, options)?;
+    let runner = Runner::new(engine, reach, options);
     // Solo runs in warm processes first; what they cannot be trusted on
     // (a kill the check pinned on the process, a mutant that never took
     // effect) runs once more in a fresh process, with the mutant on from
@@ -2402,30 +2410,23 @@ struct Runner<'a> {
     reach: &'a Reach,
     budget: Budget,
     timeouts: Timeouts,
-    pool: rayon::ThreadPool,
+    /// How many solo runs go on at once.
+    places: usize,
     done: std::sync::atomic::AtomicUsize,
     again: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> Runner<'a> {
-    fn new(
-        engine: &'a dyn Engine,
-        reach: &'a Reach,
-        options: &Options,
-    ) -> Result<Runner<'a>, String> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(options.jobs.max(1))
-            .build()
-            .map_err(|err| err.to_string())?;
-        Ok(Runner {
+    fn new(engine: &'a dyn Engine, reach: &'a Reach, options: &Options) -> Runner<'a> {
+        Runner {
             engine,
             reach,
             budget: options.budget,
             timeouts: options.timeouts,
-            pool,
+            places: options.jobs.max(1),
             done: std::sync::atomic::AtomicUsize::new(0),
             again: std::sync::atomic::AtomicUsize::new(0),
-        })
+        }
     }
 
     fn pack(&self, pack: &Pack, tag: &str, heard: &Heard) -> Result<Ran<PackRun>, String> {
@@ -2445,10 +2446,7 @@ impl<'a> Runner<'a> {
     /// A mutant's solo run and the tag of its last attempt.
     fn solo(&self, solo: Solo) -> (Result<Ran<SoloRun>, String>, String) {
         let Solo { id, fresh, stuck } = solo;
-        let tests = (!self.reach.outside.contains(&id))
-            .then(|| self.reach.by_mutant.get(&id))
-            .flatten();
-        let limit = self.timeouts.limit(self.reach, tests);
+        let limit = self.timeouts.limit_alone(self.reach, id);
         let solo = |limit: Duration, tag: &str| {
             self.within_budget(
                 limit,
@@ -2460,23 +2458,33 @@ impl<'a> Runner<'a> {
         self.confirmed(limit, tag, stuck, solo)
     }
 
-    /// Each of the solo runs, told to `done` as it ends.
+    /// Each of the solo runs, told to `done` as it ends. The longest starts
+    /// first: started last, it would be all that is left to wait for.
     fn solos(
         &self,
         solos: &[Solo],
         mut done: impl FnMut(usize, Result<Ran<SoloRun>, String>, String),
     ) {
+        let mut solos = solos.to_vec();
+        let takes = |solo: &Solo| self.timeouts.limit_alone(self.reach, solo.id);
+        solos.sort_by_cached_key(|solo| std::cmp::Reverse(takes(solo)));
+        let next = std::sync::atomic::AtomicUsize::new(0);
         let (sender, runs) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            scope.spawn(move || {
-                self.pool.install(|| {
-                    solos.par_iter().for_each_with(sender, |sender, &solo| {
-                        let (run, tag) = self.solo(solo);
-                        // Nobody listens any more only when the receiver panicked.
-                        let _ = sender.send((solo.id, run, tag));
-                    });
+            let (solos, next) = (&solos, &next);
+            for _ in 0..self.places.min(solos.len()) {
+                let sender = sender.clone();
+                scope.spawn(move || loop {
+                    let turn = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&solo) = solos.get(turn) else {
+                        return;
+                    };
+                    let (run, tag) = self.solo(solo);
+                    // Nobody listens any more only when the receiver panicked.
+                    let _ = sender.send((solo.id, run, tag));
                 });
-            });
+            }
+            drop(sender);
             for (id, run, tag) in runs {
                 done(id, run, tag);
             }
@@ -3245,7 +3253,7 @@ mod tests {
             };
             let reach = timed_reach(&[(4, &["A"])]);
             let options = options(std::path::Path::new("."));
-            let runner = Runner::new(&fake, &reach, &options).unwrap();
+            let runner = Runner::new(&fake, &reach, &options);
             let solo = Solo {
                 id: 4,
                 fresh: false,
