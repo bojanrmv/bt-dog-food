@@ -1079,12 +1079,10 @@ fn test_open(
             .extend(open.iter().map(|id| (*id, Untested::NotCached)));
         return cache::Learned::default();
     }
+    let all = pending.iter().flat_map(|t| &t.mutants);
+    let cached = all.filter(|m| result.cached.contains(&m.id)).count();
     let total = pending.iter().map(|t| t.mutants.len()).sum::<usize>();
-    progress(&format!(
-        "{} of {total} mutants come from the cache; testing the other {} (new or changed code, changed tests, or never tested; --cached tests nothing)",
-        total - open.len(),
-        open.len()
-    ));
+    progress(&to_test(open.len(), cached, total - open.len() - cached));
     // Before the sandbox copies them: a test file edited during the run is
     // not the one that ran.
     scope.prints();
@@ -1092,6 +1090,18 @@ fn test_open(
         failed(language, err, pending, result);
         cache::Learned::default()
     })
+}
+
+/// How many mutants a run tests, and why it does not test the others.
+fn to_test(open: usize, cached: usize, left_out: usize) -> String {
+    let mut text = format!("testing {open} mutants");
+    if cached > 0 {
+        text.push_str(&format!("; {cached} come from the cache, as neither their code nor their tests changed (--cached tests nothing)"));
+    }
+    if left_out > 0 {
+        text.push_str(&format!("; {left_out} are ignored"));
+    }
+    text
 }
 
 /// Stores what this run tested: cached outcomes keep the evidence they have.
@@ -4125,6 +4135,15 @@ mod tests {
             timeouts.limit(&reach, Some(&quick)),
             Duration::from_millis(21_650)
         );
+    }
+
+    #[test]
+    fn ignored_mutants_are_not_said_to_come_from_the_cache() {
+        assert_eq!(to_test(5, 0, 0), "testing 5 mutants");
+        assert_eq!(to_test(5, 0, 2), "testing 5 mutants; 2 are ignored");
+        let some = to_test(5, 3, 2);
+        assert!(some.contains("; 3 come from the cache, "), "{some}");
+        assert!(some.ends_with("; 2 are ignored"), "{some}");
     }
 
     #[test]
