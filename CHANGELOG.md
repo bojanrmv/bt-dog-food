@@ -2,6 +2,12 @@
 
 What each version changed for people who use `dgf`. A version is not released without a section here: CI and the release workflow check it, and the section becomes the notes of the GitHub release ([releasing](docs/releasing.md)). Links inside a section are full URLs, because the release page shows it too.
 
+## 0.1.12
+
+Changed:
+
+- `dgf mutate --run` saves results while it runs, about once a minute and after each language. A run that is stopped from outside, or a machine that restarts, loses only the last minutes: the same command goes on from there. They were saved only at the end.
+
 ## 0.1.11
 
 Faster:
