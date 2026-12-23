@@ -25,11 +25,18 @@ function row(test) {
   return { ancestorTitles, title: test.name, status: state, duration: test.diagnostic()?.duration };
 }
 
+// What a test file takes before its first test, in milliseconds.
+function loadTime(module) {
+  const { environmentSetupDuration = 0, prepareDuration = 0, collectDuration = 0, setupDuration = 0 } = module.diagnostic?.() ?? {};
+  return environmentSetupDuration + prepareDuration + collectDuration + setupDuration;
+}
+
 // The file dgf reads: the shape of Vitest's JSON reporter.
 function writeReport(path, modules, narrowed) {
   const testResults = modules.map((module) => ({
     name: module.moduleId,
     message: module.errors().map((error) => error.message).join('\n'),
+    load: loadTime(module),
     assertionResults: [...module.children.allTests()].map(row),
   }));
   writeFileSync(path, JSON.stringify({ testResults, narrowed }));

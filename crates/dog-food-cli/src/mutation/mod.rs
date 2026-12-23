@@ -142,17 +142,34 @@ impl Timeouts {
     /// takes every test of the homes it is given (`Reach::whole_homes`), all
     /// of their tests count, not only `tests`.
     fn limit(&self, reach: &Reach, tests: Option<&BTreeSet<String>>) -> Duration {
+        self.limit_in(reach, tests, None)
+    }
+
+    /// As `limit`, where only the homes in `whole` run every test (all of them
+    /// when `None`).
+    fn limit_in(
+        &self,
+        reach: &Reach,
+        tests: Option<&BTreeSet<String>>,
+        whole: Option<&BTreeSet<String>>,
+    ) -> Duration {
         let chosen: Vec<&String> = match tests {
             Some(tests) => tests.iter().collect(),
             None => reach.times.keys().collect(),
         };
         let homes: BTreeSet<&String> = chosen.iter().filter_map(|t| reach.home.get(*t)).collect();
         let startup: Duration = homes.iter().filter_map(|h| reach.startup.get(*h)).sum();
-        let time: Duration = if reach.whole_homes && tests.is_some() {
-            reach.time_of_homes(&homes)
-        } else {
-            chosen.iter().filter_map(|t| reach.times.get(*t)).sum()
+        let is_whole = |home: &String| {
+            reach.whole_homes && tests.is_some() && whole.is_none_or(|w| w.contains(home))
         };
+        let (every, own): (BTreeSet<&String>, _) = homes.iter().partition(|home| is_whole(home));
+        let own: BTreeSet<&String> = own;
+        let alone = chosen.iter().filter(|t| match reach.home.get(**t) {
+            Some(home) => own.contains(home),
+            None => every.is_empty(),
+        });
+        let time = alone.filter_map(|t| reach.times.get(*t)).sum::<Duration>()
+            + reach.time_of_homes(&every);
         // Built for the run, and again for the kill check.
         let fixtures = reach.fixtures_of(&chosen) * 2;
         (startup + time + fixtures).mul_f64(self.factor) + self.extra
@@ -388,6 +405,23 @@ impl Reach {
             .map(|(_, time)| *time)
             .sum();
         both_names / 2
+    }
+
+    /// What a run with a test of a home takes for the home's other tests: nothing
+    /// where they are left out, so only the homes in `whole` are here, or all.
+    fn cost_of_homes(&self, whole: Option<&BTreeSet<String>>) -> HashMap<&String, Duration> {
+        let mut costs: HashMap<&String, Duration> = HashMap::new();
+        if !self.whole_homes {
+            return costs;
+        }
+        for (test, time) in &self.times {
+            let home = self.home.get(test);
+            if let Some(home) = home.filter(|h| whole.is_none_or(|w| w.contains(*h))) {
+                // Each test is listed under two names.
+                *costs.entry(home).or_default() += *time / 2;
+            }
+        }
+        costs
     }
 
     /// The probed mutants that tests reach but whose value no test changed:
@@ -777,6 +811,12 @@ pub trait Engine: Sync {
     fn keeps_state(&self, _mutant: usize) -> bool {
         false
     }
+    /// Where a run given a test file leaves out the tests it is not for: the files
+    /// (as in `Reach::home`) where it cannot. `None` when it never does.
+    fn whole_files(&self) -> Option<BTreeSet<String>> {
+        None
+    }
+
     /// Whether a run can try several mutants on one test, one after the other
     /// ([`attempts`]).
     fn repeats_tests(&self) -> bool {
@@ -807,10 +847,12 @@ pub trait Engine: Sync {
     }
 
     /// Loads test files in one run, each load in a process of its own with its
-    /// mutant on from the start; what came of them, however the run ended.
+    /// mutant on from the start; what came of them, however the run ended. A
+    /// mutant in `tests` needs only those of its files.
     fn load_alone(
         &self,
         _loads: &[(String, usize)],
+        _tests: &HashMap<usize, &BTreeSet<String>>,
         _limit: Duration,
         _tag: &str,
     ) -> Result<together::Loads, String> {
@@ -2191,12 +2233,14 @@ const ONE_MORE_PACK: Duration = Duration::from_millis(500);
 /// carries (each one needs a pack of its own). The test that killed the mutant
 /// in an earlier run goes before them. Where mutants share a test's fixtures,
 /// `alone` names the tests that cannot: the others only cost their time again.
+/// `homes` says what a test brings along (see [`Reach::cost_of_homes`]).
 fn next_tests(
     mutants: &[usize],
     reach: &Reach,
     tried: &HashMap<usize, BTreeSet<String>>,
     count: usize,
     alone: Option<&BTreeSet<String>>,
+    homes: &HashMap<&String, Duration>,
 ) -> HashMap<usize, BTreeSet<String>> {
     let none = BTreeSet::new();
     let untried = |id: &usize| -> Vec<&String> {
@@ -2228,7 +2272,12 @@ fn next_tests(
                 None => ONE_MORE_PACK,
             };
             let more = again.min(ONE_MORE_PACK) * load.get(t).copied().unwrap_or(0);
-            (reach.first.get(&id) != Some(t), time + queues + more)
+            let brings = reach.home.get(t).and_then(|home| homes.get(home));
+            let brings = brings.copied().unwrap_or_default();
+            (
+                reach.first.get(&id) != Some(t),
+                time + queues + more + brings,
+            )
         };
         let most = count.max(tried.get(&id).map_or(0, BTreeSet::len) + 1);
         let chosen = cheapest(tests, most, cost);
@@ -2326,7 +2375,8 @@ impl<'a> Runner<'a> {
     fn pack(&self, pack: &Pack, tag: &str, heard: &Heard) -> Result<Ran<PackRun>, String> {
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
         self.within_budget(
-            self.timeouts.limit(self.reach, Some(&tests))
+            self.timeouts
+                .limit_in(self.reach, Some(&tests), self.engine.whole_files().as_ref())
                 + pack.repeats.mul_f64(self.timeouts.factor),
             |limit| {
                 self.engine
@@ -3455,7 +3505,7 @@ mod tests {
             .times
             .insert("Slow".into(), Duration::from_millis(200));
         let on_quick = |reach: &Reach| {
-            let first = next_tests(&[0, 1, 2], reach, &HashMap::new(), 1, None);
+            let first = next_tests(&[0, 1, 2], reach, &HashMap::new(), 1, None, &HashMap::new());
             let tests = first.values();
             tests.filter(|tests| tests.contains("Quick")).count()
         };
@@ -3478,7 +3528,7 @@ mod tests {
         reach.first.insert(2, "slow".into());
         // A test that is gone changes nothing.
         reach.first.insert(1, "removed".into());
-        let next = next_tests(&[1, 2], &reach, &HashMap::new(), 1, None);
+        let next = next_tests(&[1, 2], &reach, &HashMap::new(), 1, None, &HashMap::new());
         assert_eq!(next[&1], set(&["quick"]));
         assert_eq!(next[&2], set(&["slow"]));
     }
@@ -3525,10 +3575,10 @@ mod tests {
         both.times.insert("q".to_string(), Duration::from_millis(1));
         both.times
             .insert("a".to_string(), Duration::from_millis(50));
-        let first = next_tests(&[0], &both, &HashMap::new(), 1, None);
+        let first = next_tests(&[0], &both, &HashMap::new(), 1, None, &HashMap::new());
         assert!(first[&0].contains("q"), "the quickest, normally");
         both.queuing.insert("q".to_string());
-        let first = next_tests(&[0], &both, &HashMap::new(), 1, None);
+        let first = next_tests(&[0], &both, &HashMap::new(), 1, None, &HashMap::new());
         assert!(first[&0].contains("a"));
     }
 
@@ -3676,7 +3726,14 @@ mod tests {
         reach
             .times
             .insert("Other".into(), Duration::from_millis(20));
-        let first = next_tests(&[0, 1, 2, 3], &reach, &HashMap::new(), 1, None);
+        let first = next_tests(
+            &[0, 1, 2, 3],
+            &reach,
+            &HashMap::new(),
+            1,
+            None,
+            &HashMap::new(),
+        );
         let one = |id: usize| first[&id].iter().next().unwrap().clone();
         // Mutant 2 has only Fast; 0 and 1 share Fast too (half a second per
         // mutant is far less than the slow test); 3 takes Other.
@@ -3686,17 +3743,67 @@ mod tests {
         assert_eq!(one(3), "Other");
         // What the survivors get next: only tests they have not tried.
         let tried = first.clone();
-        let rest = next_tests(&[0, 2, 3], &reach, &tried, 2, None);
+        let rest = next_tests(&[0, 2, 3], &reach, &tried, 2, None, &HashMap::new());
         assert_eq!(rest[&0], BTreeSet::from(["Slow".to_string()]));
         assert!(!rest.contains_key(&2), "nothing left for 2");
         assert_eq!(rest[&3], BTreeSet::from(["Slow".to_string()]));
         // Two at once, cheapest first.
-        let both = next_tests(&[3], &reach, &HashMap::new(), 2, None);
+        let both = next_tests(&[3], &reach, &HashMap::new(), 2, None, &HashMap::new());
         assert_eq!(both[&3].len(), 2);
         assert_eq!(
-            next_tests(&[3], &reach, &HashMap::new(), 1, None)[&3],
+            next_tests(&[3], &reach, &HashMap::new(), 1, None, &HashMap::new())[&3],
             BTreeSet::from(["Other".to_string()])
         );
+    }
+
+    /// Two files: "a.ts" with a quick and a slow test, "b.ts" with one between.
+    /// Each test is there under both names, as the Node engine lists them.
+    fn two_files() -> Reach {
+        let mut reach = reach(&[(0, &["a > quick", "b > middle"])]);
+        reach.whole_homes = true;
+        for (test, home, ms) in [
+            ("quick", "a", 10),
+            ("slow", "a", 4000),
+            ("middle", "b", 100),
+        ] {
+            for name in [format!("{home} > {test}"), format!("{home} {test}")] {
+                reach.home.insert(name.clone(), format!("{home}.ts"));
+                reach.times.insert(name, Duration::from_millis(ms));
+            }
+        }
+        reach
+    }
+
+    #[test]
+    fn a_test_costs_the_rest_of_its_file_only_where_the_file_runs_whole() {
+        let reach = two_files();
+        let next = |whole: Option<&BTreeSet<String>>| {
+            let homes = reach.cost_of_homes(whole);
+            let next = next_tests(&[0], &reach, &HashMap::new(), 1, None, &homes);
+            next[&0].first().unwrap().clone()
+        };
+        assert_eq!(next(None), "b > middle");
+        assert_eq!(next(Some(&["a.ts".to_string()].into())), "b > middle");
+        assert_eq!(next(Some(&BTreeSet::new())), "a > quick");
+    }
+
+    #[test]
+    fn the_limit_leaves_out_the_tests_a_run_skips() {
+        let reach = two_files();
+        let timeouts = Timeouts {
+            factor: 1.0,
+            extra: Duration::ZERO,
+        };
+        let tests: BTreeSet<String> = ["a > quick".to_string(), "b > middle".to_string()].into();
+        let limit = |whole: Option<&str>| {
+            let whole = whole.map(|file| BTreeSet::from([file.to_string()]));
+            let limit = timeouts.limit_in(&reach, Some(&tests), whole.as_ref());
+            limit.as_millis()
+        };
+        assert_eq!(limit(None), 4110);
+        assert_eq!(limit(Some("none.ts")), 110);
+        assert_eq!(limit(Some("a.ts")), 4110);
+        assert_eq!(limit(Some("b.ts")), 110);
     }
 
     #[test]

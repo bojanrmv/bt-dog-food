@@ -45,6 +45,74 @@ fn install(package: &Path) {
     );
 }
 
+/// "mutant outcome", for every mutant of a report.
+fn verdicts(report: &serde_json::Value) -> Vec<String> {
+    let functions = report["functions"].as_array().unwrap().iter();
+    functions
+        .flat_map(|f| f["mutants"].as_array().unwrap())
+        .map(|m| format!("{} {}", m["mutant"], m["outcome"]))
+        .collect()
+}
+
+/// A run leaves out the tests it is not for, and a test that needs one of
+/// those gets it: the verdicts are those of a run per mutant.
+#[test]
+fn a_run_skips_the_tests_it_is_not_for() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-planned");
+    install(root);
+    // Only the code below: the rest of the sample has its own test.
+    for file in [
+        "src/calc.ts",
+        "src/table.ts",
+        "tests/calc.test.ts",
+        "tests/table.test.ts",
+    ] {
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+    let log = root.join("node_modules/slow.txt");
+    let code = "let base = 0;\n\
+        export const start = (value: number): void => { base = value + 1; };\n\
+        export const next = (step: number): number => base * step + 2;\n\
+        export const area = (a: number, b: number): number => a * b + a - b / 2;\n";
+    let ordered = "import { expect, it } from \"vitest\";\n\
+        import { next, start } from \"../src/steps\";\n\
+        it(\"starts\", () => { start(2); });\n\
+        it(\"goes on\", () => expect(next(5)).toBe(17));\n";
+    let slow = format!(
+        "import {{ appendFileSync }} from \"node:fs\";\n\
+        import {{ expect, it }} from \"vitest\";\n\
+        import {{ area }} from \"../src/steps\";\n\
+        it(\"is slow\", async () => {{\n  \
+          appendFileSync({log:?}, \"x\");\n  \
+          await new Promise((done) => setTimeout(done, 1000));\n\
+        }});\n\
+        it(\"has an area\", () => expect(area(3, 4)).toBeGreaterThan(9));\n"
+    );
+    std::fs::write(root.join("src/steps.ts"), code).unwrap();
+    std::fs::write(root.join("tests/steps.test.ts"), ordered).unwrap();
+    std::fs::write(root.join("tests/area.test.ts"), slow).unwrap();
+    let slow_runs = |args: &[&str]| {
+        let _ = std::fs::remove_file(&log);
+        let args = [&["--min-complexity", "1", "--no-cache"], args].concat();
+        let (_, report) = run(root, &args);
+        (report, std::fs::read(&log).unwrap_or_default().len())
+    };
+    let (many, slow) = slow_runs(&[]);
+    let (one, _) = slow_runs(&["--no-mix"]);
+    assert_eq!(verdicts(&many), verdicts(&one));
+    // Fails with no mutant on too when "starts" is left out.
+    assert_eq!(outcome(&many, "next", 3, "* -> /"), "killed", "{many}");
+    // Its own test checks nothing: the other test of the file notices it.
+    assert_eq!(outcome(&many, "start", 2, "+ -> -"), "killed", "{many}");
+    assert_eq!(outcome(&many, "area", 4, "/ -> *"), "killed", "{many}");
+    assert!(many["tally"]["survived"].as_u64().unwrap() > 0, "{many}");
+    assert_eq!(slow, 1, "the slow test runs without mutants only: {many}");
+}
+
 #[test]
 fn mutation_runs_on_a_vitest_package() {
     if !has_tools() {
@@ -152,13 +220,6 @@ fn mutation_runs_on_a_vitest_package() {
     let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
     std::fs::remove_file(&source).unwrap();
     std::fs::remove_file(&test).unwrap();
-    let verdicts = |report: &serde_json::Value| -> Vec<String> {
-        let functions = report["functions"].as_array().unwrap().iter();
-        functions
-            .flat_map(|f| f["mutants"].as_array().unwrap())
-            .map(|m| format!("{} {}", m["mutant"], m["outcome"]))
-            .collect()
-    };
     assert_eq!(verdicts(&many), verdicts(&one));
     assert!(verdicts(&many).len() > 8, "{many}");
     assert!(runs(&many) < runs(&one), "{many}");

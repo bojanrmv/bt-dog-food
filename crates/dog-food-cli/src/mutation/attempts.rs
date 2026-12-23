@@ -55,6 +55,9 @@ pub struct Attempts {
     /// Tests that failed with no mutant on after an earlier attempt: they
     /// leave state behind, and stopped repeating.
     pub leaking: BTreeSet<String>,
+    /// Tests that need another test of their file, which was left out: what they
+    /// said does not count, and their file has to run whole.
+    pub whole: BTreeSet<String>,
     /// The ones that failed in a process where the test fails without a
     /// mutant too: only a new process can judge them.
     pub unsure: BTreeSet<(String, usize)>,
@@ -64,29 +67,41 @@ impl Attempts {
     /// Reads the runner's lines: what happened, the test, the mutant.
     pub fn read(text: &str) -> Attempts {
         let mut attempts = Attempts::default();
-        for line in text.lines() {
-            let Some((what, rest)) = line.split_once('\t') else {
-                continue;
-            };
-            if what == "leak" {
-                attempts.leaking.insert(rest.to_string());
-            } else if let Some(pair) = pair(rest) {
-                if what == "unsure" {
-                    attempts.unsure.insert(pair.clone());
-                }
-                attempts.add(what, pair);
-            }
+        for (what, rest) in text.lines().filter_map(|line| line.split_once('\t')) {
+            attempts.note(what, rest);
         }
         // One whose failure was the leak's ended too, with nothing to say.
-        let leaking = &attempts.leaking;
-        attempts.trying.retain(|(test, _)| !leaking.contains(test));
+        let (leaking, whole) = (&attempts.leaking, &attempts.whole);
         attempts
+            .trying
+            .retain(|(test, _)| !leaking.contains(test) && !whole.contains(test));
+        attempts
+    }
+
+    /// One line: `what` happened to the test, and with most the mutant, in `rest`.
+    fn note(&mut self, what: &str, rest: &str) {
+        match (what, pair(rest)) {
+            ("leak", _) => {
+                self.leaking.insert(rest.to_string());
+            }
+            ("whole", _) => {
+                self.whole.insert(rest.to_string());
+            }
+            (_, Some(pair)) => {
+                if what == "unsure" {
+                    self.unsure.insert(pair.clone());
+                }
+                self.add(what, pair);
+            }
+            _ => {}
+        }
     }
 
     /// Takes in what the same run said later.
     pub fn extend(&mut self, later: Attempts) {
         self.ended.extend(later.ended);
         self.leaking.extend(later.leaking);
+        self.whole.extend(later.whole);
         self.unsure.extend(later.unsure);
         self.trying = later.trying;
     }
@@ -126,6 +141,14 @@ mod tests {
         assert_eq!(of("leaks", 2), None, "the leak's failure, not the mutant's");
         assert_eq!(attempts.leaking, ["leaks".to_string()].into());
         assert_eq!(attempts.trying, [("hangs".to_string(), 3)].into());
+    }
+
+    #[test]
+    fn a_test_that_needs_one_left_out_says_nothing_about_its_mutants() {
+        let attempts = Attempts::read("try\ta > b\t1\nwhole\ta > b\ntry\tc\t2\nfail\tc\t2\n");
+        assert_eq!(attempts.whole, ["a > b".to_string()].into());
+        assert!(attempts.trying.is_empty() && attempts.leaking.is_empty());
+        assert_eq!(attempts.ended, [(("c".to_string(), 2), false)].into());
     }
 
     #[test]

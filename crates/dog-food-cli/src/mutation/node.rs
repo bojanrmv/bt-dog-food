@@ -76,6 +76,9 @@ pub struct NodeTests {
     copies: AtomicBool,
     /// Whether test files share the modules they load.
     shares: AtomicBool,
+    /// The test files (as in `Reach::home`) that run whole: a test in them needs
+    /// another one, so the ones a run is not for cannot be left out.
+    whole: Mutex<BTreeSet<String>>,
     /// Angular: what the builds of the tests left (see [`NodeTests::build_tests`]).
     built: Mutex<TestBuilds>,
 }
@@ -196,6 +199,7 @@ impl NodeTests {
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
+            whole: Mutex::default(),
             built: Mutex::default(),
             sandbox: sandbox.to_path_buf(),
             mutated: files
@@ -675,7 +679,13 @@ impl NodeTests {
     /// What a run that repeated tests shows. When no mutant took effect in it,
     /// dgf's runner does not work here: nothing of the run counts, and later runs
     /// carry one mutant per test.
-    fn attempts_of(&self, attempted: &str, took_effect: &str, timed_out: bool) -> PackRun {
+    fn attempts_of(
+        &self,
+        attempted: &str,
+        took_effect: &str,
+        timed_out: bool,
+        reach: &Reach,
+    ) -> PackRun {
         let exec::Noted { activated, endless } = exec::Noted::read(took_effect);
         let works = !activated.is_empty();
         if !works && timed_out {
@@ -688,17 +698,37 @@ impl NodeTests {
             );
             self.repeats.store(false, Ordering::Relaxed);
         }
+        let attempts = match works {
+            true => Attempts::read(attempted),
+            false => Attempts::default(),
+        };
+        self.run_whole(attempts.whole.iter().filter_map(|t| reach.home.get(t)));
         Some(TestResults {
-            attempts: Some(if works {
-                Attempts::read(attempted)
-            } else {
-                Attempts::default()
-            }),
+            attempts: Some(attempts),
             activated: Some(activated),
             endless,
             timed_out,
             ..TestResults::default()
         })
+    }
+
+    /// Has these test files run whole from here on.
+    fn run_whole<'f>(&self, files: impl Iterator<Item = &'f String>) {
+        let mut whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
+        for file in files {
+            if whole.insert(file.clone()) {
+                debug!(
+                    "warm",
+                    "{file}: a test needs another one of the file, so it runs whole"
+                );
+            }
+        }
+    }
+
+    /// The files that run whole, as dgf's Vitest runner reads them.
+    fn whole_list(&self) -> String {
+        let whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
+        whole.iter().map(|file| format!("{file}\n")).collect()
     }
 
     /// What the run without mutants, which took `wall`, says about reach.
@@ -719,7 +749,10 @@ impl NodeTests {
         let startup = report
             .home
             .values()
-            .map(|file| (file.clone(), per_file))
+            .map(|file| {
+                let load = report.loads.get(file).copied();
+                (file.clone(), load.unwrap_or(per_file))
+            })
             .collect();
         let package = self
             .package
@@ -1221,6 +1254,11 @@ impl Engine for NodeTests {
         self.repeats.load(Ordering::Relaxed)
     }
 
+    fn whole_files(&self) -> Option<BTreeSet<String>> {
+        let whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
+        self.repeats_tests().then(|| whole.clone())
+    }
+
     fn confirms_survivors(&self) -> bool {
         true
     }
@@ -1245,6 +1283,7 @@ impl Engine for NodeTests {
     fn load_alone(
         &self,
         loads: &[(String, usize)],
+        tests: &HashMap<usize, &BTreeSet<String>>,
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {
@@ -1257,11 +1296,14 @@ impl Engine for NodeTests {
             .collect();
         std::fs::create_dir_all(path("taken"))
             .and_then(|()| std::fs::write(path("alone.txt"), lines))
+            .and_then(|()| std::fs::write(path("tests.json"), serde_json::json!(tests).to_string()))
             .map_err(|err| err.to_string())?;
         let env = [
             ("DGF_ALONE", path("alone.txt")),
             ("DGF_ALONE_TAKEN", path("taken")),
             ("DGF_ALONE_SAID", path("said.txt")),
+            ("DGF_ALONE_TESTS", path("tests.json")),
+            ("DGF_WHOLE", self.whole_list()),
         ];
         let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();
         self.run(&copies, &env, limit, &folder)?;
@@ -1350,6 +1392,7 @@ impl Engine for NodeTests {
         if repeats {
             env.push(("DGF_ATTEMPTS", path(&plan)));
             env.push(("DGF_ATTEMPTED", path(&attempted)));
+            env.push(("DGF_WHOLE", self.whole_list()));
         } else {
             env.push(("DGF_PLAN", path(&plan)));
         }
@@ -1358,7 +1401,7 @@ impl Engine for NodeTests {
         if repeats {
             let attempted = std::fs::read_to_string(&attempted).unwrap_or_default();
             let timed_out = status == TestRun::TimedOut;
-            return Ok(self.attempts_of(&attempted, &took_effect, timed_out));
+            return Ok(self.attempts_of(&attempted, &took_effect, timed_out, reach));
         }
         Ok((status != TestRun::TimedOut)
             .then(|| pack_results(report.outcome, &pack.plan, &took_effect)))
@@ -1699,6 +1742,8 @@ struct Report {
     home: HashMap<String, String>,
     /// Test name → how long it ran.
     times: HashMap<String, Duration>,
+    /// Test file → what it took before its first test, where the runner tells.
+    loads: HashMap<String, Duration>,
     /// The first test file that failed with no test reported, and why.
     first_failure: Option<String>,
     /// Tests that queue a mock's next value: one that fails can leave the value
@@ -1728,6 +1773,9 @@ struct JsonFile {
     /// Why the file failed before its tests ran (an import, a setup file).
     #[serde(default)]
     message: String,
+    /// Milliseconds before its first test. Written by dgf's own reporter.
+    #[serde(default)]
+    load: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1756,6 +1804,7 @@ impl Report {
         self.outcome.extend(other.outcome);
         self.home.extend(other.home);
         self.times.extend(other.times);
+        self.loads.extend(other.loads);
         self.queuing.extend(other.queuing);
         self.narrowed = self.narrowed.or(other.narrowed);
         self.free = self.free.max(other.free);
@@ -1782,6 +1831,9 @@ impl Report {
                     format!("{home}: {first}")
                 });
             }
+            let load = file.load.filter(|ms| *ms > 0.0);
+            let load = load.map(|ms| Duration::from_secs_f64(ms / 1000.0));
+            report.loads.extend(load.map(|load| (home.clone(), load)));
             report.note_queuing(&file);
             for test in file.tests.iter().filter(|t| t.finished(runner)) {
                 report.add(test, &home);
@@ -1945,6 +1997,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
+            whole: Mutex::default(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Vitest,
@@ -2004,6 +2057,7 @@ process.exit(1);
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
+            whole: Mutex::default(),
             built: Mutex::default(),
             package: dir.path().to_path_buf(),
             runner: Runner::Jest,
@@ -2364,6 +2418,7 @@ process.exit(1);
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
+            whole: Mutex::default(),
             built: Mutex::default(),
             package: package.to_path_buf(),
             runner: Runner::Vitest,
@@ -2396,6 +2451,7 @@ process.exit(1);
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
+            whole: Mutex::default(),
             built: Mutex::default(),
             package: PathBuf::from("web"),
             runner: Runner::Angular,
@@ -2550,6 +2606,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             repeats: AtomicBool::new(false),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
+            whole: Mutex::default(),
             built: Mutex::default(),
             package: package.clone(),
             runner: Runner::Angular,
