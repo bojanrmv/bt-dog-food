@@ -5,7 +5,7 @@
 // through two arrays in AppDomain data, "DgfSignal" and "DgfState"; NUnit's own
 // test context, which follows the test wherever it runs, comes first when the
 // tests are NUnit's.
-//   DGF_MUTANT  one mutant id, active for every test
+//   DGF_MUTANT  one mutant id, active for every test, or several with commas between
 //   A run that records reach writes "test<TAB>mutant id" for every switch reached;
 //               the test is empty outside any test and inside a static
 //               constructor, a field initializer, a lazy cache's factory,
@@ -33,6 +33,8 @@ namespace DogFood.Mutation
     internal static class DgfMutants
     {
         private static readonly int Active = ReadActive();
+        /// The mutants on together from the start, when there are several.
+        private static readonly System.Collections.Generic.HashSet<int> Many = ReadMany();
         private static readonly object Gate = new object();
         private static readonly System.Func<string> NUnitTest = FindNUnit();
         /// This process's reach file in the folder of the run that records reach.
@@ -56,8 +58,9 @@ namespace DogFood.Mutation
         private static readonly int[] Signal = System.AppDomain.CurrentDomain.GetData("DgfSignal") as int[];
         /// Its objects: the plan (test to mutant), the plan's mutants, the reach folder, the running
         /// test, the mutants reached while no test is known, the planned pairs that took effect, each
-        /// test's limit, and what to tell about a mutant that was stopped.
-        private static readonly object[] State = System.AppDomain.CurrentDomain.GetData("DgfState") as object[] ?? new object[8];
+        /// test's limit, what to tell about a mutant that was stopped, and the mutants of several on
+        /// together that took effect.
+        private static readonly object[] State = System.AppDomain.CurrentDomain.GetData("DgfState") as object[] ?? new object[9];
         /// Whether the worker's numbers say it all: it knows the running test, which NUnit alone does for its own.
         private static readonly bool Direct = Signal != null && Control == null && NUnitTest == null;
 
@@ -92,9 +95,9 @@ namespace DogFood.Mutation
             {
                 RecordAll(folder, test, first, last);
             }
-            if (Active >= first && Active <= last)
+            if (Active >= 0 || Many != null)
             {
-                return Active;
+                return OnFromStart(first, last);
             }
             var planned = PlannedFor(test);
             if (planned < first || planned > last)
@@ -103,6 +106,34 @@ namespace DogFood.Mutation
             }
             Activated(test, planned);
             return planned;
+        }
+
+        /// The mutant of `first` to `last` that is on for the whole process; -1 for none.
+        private static int OnFromStart(int first, int last)
+        {
+            for (var id = first; id <= last; id++)
+            {
+                if (Active == id || (Many != null && OneOfMany(id)))
+                {
+                    return id;
+                }
+            }
+            return -1;
+        }
+
+        /// Whether `id` is on together with others, which is noted.
+        private static bool OneOfMany(int id)
+        {
+            if (!Many.Contains(id))
+            {
+                return false;
+            }
+            var on = State[8] as System.Collections.Concurrent.ConcurrentDictionary<int, bool>;
+            if (on != null)
+            {
+                on.TryAdd(id, true);
+            }
+            return true;
         }
 
         /// The value a table of constants has with one of its mutants, worked out once.
@@ -158,6 +189,10 @@ namespace DogFood.Mutation
             if (Active == id)
             {
                 return true;
+            }
+            if (Many != null)
+            {
+                return OneOfMany(id);
             }
             if (!InPlan(id))
             {
@@ -860,6 +895,21 @@ namespace DogFood.Mutation
             { "System.Collections.Concurrent.ConcurrentDictionary`2", "GetOrAdd" },
             { "Microsoft.Extensions.Caching.Memory.CacheExtensions", "GetOrCreate" },
         };
+
+        private static System.Collections.Generic.HashSet<int> ReadMany()
+        {
+            var text = System.Environment.GetEnvironmentVariable("DGF_MUTANT") ?? "";
+            if (text.IndexOf(',') < 0)
+            {
+                return null;
+            }
+            var ids = new System.Collections.Generic.HashSet<int>();
+            foreach (var part in text.Split(','))
+            {
+                ids.Add(int.Parse(part));
+            }
+            return ids;
+        }
 
         private static int ReadActive()
         {

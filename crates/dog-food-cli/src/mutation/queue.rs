@@ -16,7 +16,7 @@
 //! there is, and started last it would be all that is left to wait for.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -101,6 +101,8 @@ struct Queue<'a> {
     /// Those of them whose test did not end.
     endless: BTreeSet<usize>,
     timeouts: Timeouts,
+    /// Mutants that wait for one new process with many of them on, after the packs.
+    held: HashSet<usize>,
     /// How long a run alone may take, for the mutants asked about so far.
     alone_takes: HashMap<usize, Duration>,
     /// How often each mutant's pack was cut short.
@@ -138,6 +140,8 @@ pub fn run(
     let runner = Runner::new(engine, reach, options);
     let (outside, ready): (Vec<usize>, Vec<usize>) =
         reached.iter().partition(|id| reach.outside.contains(id));
+    let batches = engine.batches(&outside, reach, options.jobs).into_iter();
+    let held = batches.flat_map(|batch| batch.mutants).collect();
     let alone = engine.shares_fixtures(reach);
     let mut queue = Queue {
         engine,
@@ -148,6 +152,7 @@ pub fn run(
         packs: VecDeque::new(),
         running: HashMap::new(),
         alone: !engine.confirms_together() && places == options.jobs.max(1),
+        held,
         endless: BTreeSet::new(),
         timeouts: options.timeouts,
         alone_takes: HashMap::new(),
@@ -290,7 +295,8 @@ impl Queue<'_> {
         }
         let (timeouts, reach) = (self.timeouts, self.reach);
         let mut longest = None;
-        for &id in &self.left.solo {
+        let free = self.left.solo.iter().filter(|id| !self.held.contains(id));
+        for &id in free {
             let takes = *self
                 .alone_takes
                 .entry(id)
@@ -537,6 +543,7 @@ mod tests {
             packs: VecDeque::new(),
             running: HashMap::from([(0, running)]),
             alone: true,
+            held: HashSet::new(),
             endless: BTreeSet::new(),
             timeouts: Timeouts::default(),
             alone_takes: HashMap::new(),
@@ -592,6 +599,17 @@ mod tests {
         let (went, stayed, left) = go_on_after(&results, Duration::from_secs(2));
         assert_eq!((went, stayed), (vec![1, 4], vec![2, 3]));
         assert_eq!(left.solo, BTreeSet::from([3]));
+    }
+
+    #[test]
+    fn a_mutant_that_waits_for_others_does_not_run_alone() {
+        with_pack(|queue| {
+            queue.left.solo = BTreeSet::from([2, 3]);
+            queue.held = HashSet::from([3]);
+            let next = queue.next_alone();
+            assert!(matches!(next, Some(Job::Alone(solo)) if solo.id == 2));
+            assert!(queue.next_alone().is_none());
+        });
     }
 
     #[test]

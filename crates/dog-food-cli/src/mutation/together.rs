@@ -12,7 +12,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use super::{Engine, Options, Outcome, Ran, Reach, RunResult, Runner, Timeouts};
+use super::{
+    crowd, loading, Engine, Options, Outcome, Ran, Reach, RunResult, Runner, TestResults, Timeouts,
+};
 
 /// The most survivors in one run, and the most time their tests may take in
 /// each of the run's processes: a run that has to stop loses little.
@@ -26,9 +28,38 @@ pub struct Loads {
     failed: HashSet<(usize, String)>,
     /// The (mutant, test file) pairs whose load ran to its end.
     ended: HashSet<(usize, String)>,
+    /// The (mutant, test file) pairs where one of several mutants took effect.
+    on: HashSet<(usize, String)>,
 }
 
+/// A load of a test file (C#: a new process for a test class), and the mutants
+/// on in it.
+pub type Load = (String, Vec<usize>);
+
 impl Loads {
+    /// The load of `part` with `mutants` on, from what its tests did.
+    pub fn of(mutants: &[usize], part: &str, passed: bool, results: &TestResults) -> Loads {
+        let mut loads = Loads::default();
+        for id in mutants {
+            for (test, passed) in &results.outcome {
+                let into = if *passed {
+                    &mut loads.passed
+                } else {
+                    &mut loads.failed
+                };
+                into.insert((*id, test.clone()));
+            }
+        }
+        let each = || mutants.iter().map(|id| (*id, part.to_string()));
+        if passed {
+            loads.ended.extend(each());
+        }
+        let on = results.activated.iter().flatten().map(|(_, id)| *id);
+        let on: HashSet<usize> = on.collect();
+        loads.on.extend(each().filter(|(id, _)| on.contains(id)));
+        loads
+    }
+
     /// Reads "what<TAB>mutant<TAB>test or file" lines.
     pub fn read(text: &str) -> Loads {
         let mut loads = Loads::default();
@@ -44,6 +75,7 @@ impl Loads {
             match what {
                 "pass" => loads.passed.insert((id, name.to_string())),
                 "fail" => loads.failed.insert((id, name.to_string())),
+                "on" => loads.on.insert((id, name.to_string())),
                 "end" => loads.ended.insert((id, name.to_string())),
                 _ => false,
             };
@@ -52,10 +84,43 @@ impl Loads {
     }
 
     /// The tests that failed with mutant `id` on, but for the `failing` ones.
-    fn failed_with(&self, id: usize, failing: &BTreeSet<String>) -> BTreeSet<String> {
+    pub fn failed_with(&self, id: usize, failing: &BTreeSet<String>) -> BTreeSet<String> {
         let own = self.failed.iter().filter(|(mutant, _)| *mutant == id);
         let tests = own.map(|(_, test)| test.clone());
         tests.filter(|test| !failing.contains(test)).collect()
+    }
+
+    /// Whether the load of `file` with mutant `id` on failed: a test of it did, but
+    /// for those that fail without a mutant, or it did not come to its end.
+    pub fn noticed(&self, id: usize, file: &str, reach: &Reach) -> bool {
+        let here = |test: &String| reach.part_of(test).is_some_and(|part| part == file);
+        let own = self.failed.iter().filter(|(mutant, _)| *mutant == id);
+        let mut own = own
+            .map(|(_, test)| test)
+            .filter(|test| here(test))
+            .peekable();
+        match own.peek() {
+            Some(_) => own.any(|test| !reach.failing.contains(test)),
+            None => !self.ended.contains(&(id, file.to_string())),
+        }
+    }
+
+    /// Those of `ids` that took effect in the load of `file` they shared; all of
+    /// them when it ended before it could tell.
+    pub fn in_effect(&self, ids: &[usize], file: &str) -> Vec<usize> {
+        let on = |id: &&usize| self.on.contains(&(**id, file.to_string()));
+        let own: Vec<usize> = ids.iter().filter(on).copied().collect();
+        if own.is_empty() {
+            return ids.to_vec();
+        }
+        own
+    }
+
+    pub fn extend(&mut self, other: Loads) {
+        self.passed.extend(other.passed);
+        self.failed.extend(other.failed);
+        self.ended.extend(other.ended);
+        self.on.extend(other.on);
     }
 
     fn passed_with(&self, id: usize) -> BTreeSet<String> {
@@ -89,15 +154,15 @@ impl Loads {
 
 /// The tests mutant `id` needs, but for one reached while modules load: any test
 /// of the files that loaded it can notice that one.
-fn needed(id: usize, reach: &Reach) -> Option<&BTreeSet<String>> {
+pub fn needed(id: usize, reach: &Reach) -> Option<&BTreeSet<String>> {
     let outside = reach.outside.contains(&id);
     reach.by_mutant.get(&id).filter(|_| !outside)
 }
 
 /// A mutant to run alone with others, and the test files it needs.
-struct Alone {
-    id: usize,
-    files: Vec<String>,
+pub struct Alone {
+    pub id: usize,
+    pub files: Vec<String>,
     /// How long their tests may take, the extra time apart.
     time: Duration,
 }
@@ -105,14 +170,9 @@ struct Alone {
 impl Alone {
     fn of(id: usize, engine: &dyn Engine, reach: &Reach, timeouts: &Timeouts) -> Alone {
         let files = engine.files_noticing(id, reach);
-        let holds = |home: &String| files.contains(&home.replace('\\', "/"));
         let time = match needed(id, reach) {
             Some(tests) => timeouts.limit_in(reach, Some(tests), engine.whole_files().as_ref()),
-            None => {
-                let tests = reach.home.iter().filter(|(_, home)| holds(home));
-                let tests = tests.map(|(test, _)| test.clone()).collect();
-                timeouts.limit(reach, Some(&tests))
-            }
+            None => timeouts.limit(reach, Some(&reach.tests_of(&files))),
         };
         Alone {
             id,
@@ -122,9 +182,14 @@ impl Alone {
     }
 }
 
+/// How long the loads of one run may take.
+fn most_time(options: &Options) -> Duration {
+    MOST_TIME.mul_f64(options.timeouts.factor) * options.jobs.max(1) as u32
+}
+
 /// `mutants` in groups that each make one run in `jobs` processes.
 fn groups(mutants: Vec<Alone>, options: &Options) -> Vec<Vec<Alone>> {
-    let most = MOST_TIME.mul_f64(options.timeouts.factor) * options.jobs.max(1) as u32;
+    let most = most_time(options);
     let mut groups: Vec<Vec<Alone>> = Vec::new();
     let mut time = Duration::ZERO;
     for one in mutants {
@@ -152,13 +217,16 @@ pub fn confirm(
     options: &Options,
     result: &mut RunResult,
 ) -> Result<BTreeSet<usize>, String> {
-    let mut confirmed = BTreeSet::new();
     if !engine.confirms_together() {
-        return Ok(confirmed);
+        return Ok(BTreeSet::new());
     }
     let runner = Runner::new(engine, reach, options);
+    let at_once = crowd::survivors(&runner, survivors);
+    options.meter.decided_more(at_once.len());
+    let mut confirmed: BTreeSet<usize> = at_once.into_keys().collect();
+    let left = survivors.iter().filter(|id| !confirmed.contains(id));
     let alone = |id: &usize| Alone::of(*id, engine, reach, &options.timeouts);
-    let groups = groups(survivors.iter().map(alone).collect(), options);
+    let groups = groups(left.map(alone).collect(), options);
     for (n, group) in groups.iter().enumerate() {
         let loads = run(&runner, group, &[], &format!("c{n}"));
         let survived = |one: &&Alone| {
@@ -189,7 +257,7 @@ pub fn confirm(
 }
 
 /// The mutant of a load with none: no switch has it.
-const NO_MUTANT: usize = 1 << 31;
+pub const NO_MUTANT: usize = 1 << 31;
 
 /// Runs the mutants of `solo` that are reached while modules load, many in one
 /// run, and records what came of them; returns the ones that are decided. Each
@@ -203,23 +271,31 @@ pub fn modules(
     result: &mut RunResult,
     killers: &mut HashMap<usize, Vec<String>>,
 ) -> Result<BTreeSet<usize>, String> {
-    if options.no_mix || !engine.loads_apart() {
+    if options.no_mix {
         return Ok(BTreeSet::new());
     }
     let runner = Runner::new(engine, reach, options);
-    let known: Vec<Alone> = solo
-        .iter()
-        .filter(|id| reach.outside.contains(id))
-        .map(|id| Alone::of(*id, engine, reach, &options.timeouts))
-        .filter(|one| !one.files.is_empty())
-        .collect();
-    let (survived, failed) = survivors_of_loading(&runner, groups(known, options));
-    let failed_by: Tests = failed
-        .iter()
-        .map(|(one, tests)| (one.id, tests.clone()))
-        .collect();
-    let failed = failed.into_iter().map(|(one, _)| one).collect();
-    let killed = killed_again(&runner, &groups(failed, options), &failed_by);
+    let outside = solo.iter().filter(|id| reach.outside.contains(id));
+    let outside: Vec<usize> = outside.copied().collect();
+    let alone = |id: &usize| Alone::of(*id, engine, reach, &options.timeouts);
+    let (mut survived, mut killed) = (Tests::new(), Tests::new());
+    for batch in engine.batches(&outside, reach, options.jobs) {
+        let mutants: Vec<Alone> = batch.mutants.iter().map(alone).collect();
+        let decided = loading::at_once(&runner, options, &mutants, batch.tests);
+        survived.extend(decided.0);
+        killed.extend(decided.1);
+    }
+    // Where test files share a process, a module loads under the first one that
+    // needs it: only a run with every test decides about the others.
+    if engine.loads_apart() {
+        let open = |one: &Alone| !survived.contains_key(&one.id) && !killed.contains_key(&one.id);
+        let left = outside.iter().map(alone).filter(open).collect();
+        let (alone, failed_by) = survivors_of_loading(&runner, groups(left, options));
+        let again = |(id, tests): (&usize, &BTreeSet<String>)| failing_files(*id, tests, &runner);
+        let failed = failed_by.iter().map(again).collect();
+        killed.extend(killed_again(&runner, &groups(failed, options), &failed_by));
+        survived.extend(alone);
+    }
     debug!(
         "together",
         "mutants reached while modules load: {} survived and {} killed in runs of many",
@@ -233,7 +309,7 @@ pub fn modules(
     }
     for (id, tests) in killed {
         result.outcomes.insert(id, Outcome::Killed);
-        killers.insert(id, tests);
+        killers.insert(id, tests.into_iter().collect());
     }
     let (started, _) = runner.finish();
     result.test_runs += started;
@@ -245,18 +321,15 @@ type Tests = HashMap<usize, BTreeSet<String>>;
 
 /// The mutants whose loads all ended, with the tests that passed, and those
 /// with a test that failed.
-fn survivors_of_loading(
-    runner: &Runner,
-    groups: Vec<Vec<Alone>>,
-) -> (Tests, Vec<(Alone, BTreeSet<String>)>) {
-    let (mut survived, mut failed) = (HashMap::new(), Vec::new());
+fn survivors_of_loading(runner: &Runner, groups: Vec<Vec<Alone>>) -> (Tests, Tests) {
+    let (mut survived, mut failed) = (Tests::new(), Tests::new());
     for (n, group) in groups.into_iter().enumerate() {
         let loads = run(runner, &group, &[], &format!("m{n}"));
         for one in group {
             let by = loads.failed_with(one.id, &runner.reach.failing);
             let passed = loads.passed_with(one.id);
             if !by.is_empty() {
-                failed.push((one, by));
+                failed.insert(one.id, by);
             } else if loads.all_ended(one.id, &one.files) && !passed.is_empty() {
                 survived.insert(one.id, passed);
             }
@@ -265,14 +338,24 @@ fn survivors_of_loading(
     (survived, failed)
 }
 
+/// Mutant `id` with the files of the tests that failed with it.
+fn failing_files(id: usize, tests: &BTreeSet<String>, runner: &Runner) -> Alone {
+    let parts = tests.iter().filter_map(|test| runner.reach.part_of(test));
+    let files: BTreeSet<String> = parts.collect();
+    let files: Vec<String> = files.into_iter().collect();
+    let tests = runner.reach.tests_of(&files);
+    let time = runner.timeouts.limit(runner.reach, Some(&tests));
+    Alone {
+        id,
+        time: time.saturating_sub(runner.timeouts.extra),
+        files,
+    }
+}
+
 /// The mutants a test of `failed_by` fails with in a second load as well,
 /// while its files pass with no mutant, and those tests.
-fn killed_again(
-    runner: &Runner,
-    groups: &[Vec<Alone>],
-    failed_by: &Tests,
-) -> HashMap<usize, Vec<String>> {
-    let mut killed = HashMap::new();
+fn killed_again(runner: &Runner, groups: &[Vec<Alone>], failed_by: &Tests) -> Tests {
+    let mut killed = Tests::new();
     for (n, group) in groups.iter().enumerate() {
         let files: BTreeSet<&String> = group.iter().flat_map(|one| &one.files).collect();
         let clean: Vec<(String, usize)> =
@@ -280,7 +363,7 @@ fn killed_again(
         let loads = run(runner, group, &clean, &format!("k{n}"));
         for one in group {
             let again = loads.failed_with(one.id, &runner.reach.failing);
-            let by: Vec<String> = again.intersection(&failed_by[&one.id]).cloned().collect();
+            let by: BTreeSet<String> = again.intersection(&failed_by[&one.id]).cloned().collect();
             if !by.is_empty() && loads.all_ended(NO_MUTANT, &one.files) {
                 killed.insert(one.id, by);
             }
@@ -295,17 +378,49 @@ fn run(runner: &Runner, group: &[Alone], others: &[(String, usize)], tag: &str) 
     let own = group
         .iter()
         .flat_map(|one| one.files.iter().map(|file| (file.clone(), one.id)));
-    let loads: Vec<(String, usize)> = own.chain(others.iter().cloned()).collect();
-    let tests = group.iter().map(|one| one.id);
-    let tests = tests
-        .filter_map(|id| Some((id, needed(id, runner.reach)?)))
+    let loads: Vec<Load> = own
+        .chain(others.iter().cloned())
+        .map(|(file, id)| (file, vec![id]))
         .collect();
     // The others take no longer than the mutants whose files they are.
     let time: Duration = group.iter().map(|one| one.time).sum();
     let limit = time * if others.is_empty() { 1 } else { 2 } + runner.timeouts.extra;
+    run_loads(runner, &loads, limit, tag)
+}
+
+/// What came of `loads`, whose mutants need every test of the files, in runs
+/// that each take about as long as one of [`groups`].
+pub fn load(runner: &Runner, options: &Options, loads: &[Load], tag: &str) -> Loads {
+    let time = |(file, _): &Load| {
+        let tests = runner.reach.tests_of(std::slice::from_ref(file));
+        let limit = runner.timeouts.limit(runner.reach, Some(&tests));
+        limit.saturating_sub(runner.timeouts.extra)
+    };
+    let mut said = Loads::default();
+    let mut from = 0;
+    while from < loads.len() {
+        let mut taken = time(&loads[from]);
+        let mut to = from + 1;
+        while to < loads.len() && taken + time(&loads[to]) <= most_time(options) {
+            taken += time(&loads[to]);
+            to += 1;
+        }
+        let limit = taken + runner.timeouts.extra;
+        let tag = format!("{tag}-{to}");
+        said.extend(run_loads(runner, &loads[from..to], limit, &tag));
+        from = to;
+    }
+    said
+}
+
+fn run_loads(runner: &Runner, loads: &[Load], limit: Duration, tag: &str) -> Loads {
     let ran = runner.within_budget(
         limit,
-        |limit| runner.engine.load_alone(&loads, &tests, limit, tag),
+        |limit| {
+            runner
+                .engine
+                .load_alone(loads, runner.reach, runner.places, limit, tag)
+        },
         |_| false,
     );
     match ran {
@@ -348,6 +463,27 @@ mod tests {
         assert!(!survived(5, &["a"], &both), "a file did not load");
         assert!(!survived(6, &["a"], &x), "nothing said about it");
         assert!(!survived(5, &[], &x), "no tests, nothing confirmed");
+    }
+
+    #[test]
+    fn a_load_of_many_tells_which_took_effect_and_whether_a_test_noticed() {
+        let text = "pass\t1\ta\npass\t2\ta\non\t2\tx.ts\nend\t1\tx.ts\nend\t2\tx.ts\n\
+                    fail\t3\told\non\t3\tx.ts\nfail\t4\tb\nend\t4\ty.ts\n";
+        let mut loads = Loads::default();
+        loads.extend(Loads::read(text));
+        let mut reach = Reach::default();
+        for test in ["a", "b", "old"] {
+            reach.home.insert(test.into(), "x.ts".into());
+        }
+        reach.failing.insert("old".into());
+        reach.whole_homes = true;
+        assert!(!loads.noticed(1, "x.ts", &reach));
+        assert!(loads.noticed(1, "y.ts", &reach), "it did not end");
+        assert!(!loads.noticed(3, "x.ts", &reach), "fails without a mutant");
+        assert!(loads.noticed(4, "x.ts", &reach));
+        assert!(!loads.noticed(4, "y.ts", &reach), "failed in another file");
+        assert_eq!(loads.in_effect(&[1, 2], "x.ts"), [2]);
+        assert_eq!(loads.in_effect(&[1, 2], "y.ts"), [1, 2], "nothing said");
     }
 
     #[test]
