@@ -14,9 +14,12 @@ function __dgfIs(id: number): boolean {
   const test: string = s.shared.has(name) ? __dgfPath(s.root, file) + " > " + name : name;
   const key = test + "\t" + id + "\t" + file;
   if (s.reach) {
-    const hits = (s.seen.get(key) || 0) + 1;
-    s.seen.set(key, hits);
-    if (hits === 1) s.fs.appendFileSync(s.reach, key + "\n");
+    // Code that runs while a module loads runs once, whichever test needs the module first: no test reaches it.
+    const loads = !__dgfLoaded || g.__dgfLoading.size > 0;
+    const by = loads ? "\t" + id + "\t" + file : key;
+    const hits = (s.seen.get(by) || 0) + 1;
+    s.seen.set(by, hits);
+    if (hits === 1) s.fs.appendFileSync(s.reach, by + "\n");
     // From 8192 on, every doubling is written down: a mutant reached far more often is in an endless loop.
     if (hits >= 8192 && Number.isInteger(Math.log2(hits))) s.fs.appendFileSync(s.hits, test + "\t" + id + "\t" + hits + "\n");
   }
@@ -41,6 +44,17 @@ function __dgfRuns(): boolean {
 // Returns, though its type says it never does: the compiler then takes no type from the mutated branch of a statement that ends with it.
 function __dgfEnd(): never {
   return undefined as never;
+}
+
+// The first and the last thing that happen as this module loads.
+function __dgfLoads(): void {
+  const g: any = globalThis;
+  (g.__dgfLoading || (g.__dgfLoading = new Set())).add(__dgfIs);
+}
+
+function __dgfLoadEnds(): boolean {
+  __dgfLoads();
+  return (globalThis as any).__dgfLoading.delete(__dgfIs);
 }
 
 // The path of a file as dgf has it: from the package's folder, with forward slashes.
@@ -103,3 +117,6 @@ function __dgfLoad(g: any): any {
   const shared: any = env.DGF_SHARED && fs ? JSON.parse(String(fs.readFileSync(env.DGF_SHARED, "utf8"))) : { root: "", names: [] };
   return { root: shared.root, shared: new Set<string>(shared.names), active, many, plan, limits, reach, hits, seen: new Map<string, number>(), on: new Set<string>(), activated: env.DGF_ACTIVATED, fs };
 }
+
+// Undefined until here.
+var __dgfLoaded: boolean = __dgfLoadEnds();

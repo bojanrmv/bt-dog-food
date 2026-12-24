@@ -652,7 +652,8 @@ pub fn write(kind: Kind, files: &[FileMutants], sandbox: &Path) -> Result<(), St
                     ""
                 };
                 format!(
-                    "{pragma}{}{}",
+                    "{pragma}{}{}{}",
+                    loads_first(&file.source),
                     schemata_typed(
                         &file.source,
                         language,
@@ -673,6 +674,21 @@ pub fn write(kind: Kind, files: &[FileMutants], sandbox: &Path) -> Result<(), St
         write_if_changed(&project.join(CSHARP_CLASS_FILE), CSHARP_CLASS)?;
     }
     Ok(())
+}
+
+/// Goes before the source, on its first line: notes that the module loads. Not
+/// before what has to come first in a file: directives and some comments.
+fn loads_first(source: &str) -> &'static str {
+    let comes_first = |line: &str| {
+        let starts = ["#!", "///", "'use ", "\"use "];
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        starts.iter().any(|start| line.starts_with(start)) || line.contains("@jsx")
+    };
+    if source.lines().any(comes_first) {
+        ""
+    } else {
+        "__dgfLoads(); "
+    }
 }
 
 /// Leaves a file alone (and its time, which incremental builds go by) when
@@ -977,7 +993,7 @@ mod tests {
         // The mutated branch keeps the original's type: `never | T` is `T`.
         assert!(
             text.starts_with(
-                "// @ts-nocheck\nexport function f(a: number) {\n  return (__dgfIs(0) ? (a >= 1) as never : (a > 1));\n}\n"
+                "// @ts-nocheck\n__dgfLoads(); export function f(a: number) {\n  return (__dgfIs(0) ? (a >= 1) as never : (a > 1));\n}\n"
             ),
             "{text}"
         );
@@ -988,5 +1004,19 @@ mod tests {
             js.contains("return (__dgfIs(0) ? (a >= 1) : (a > 1));"),
             "{js}"
         );
+    }
+
+    #[test]
+    fn what_has_to_come_first_in_a_file_stays_first() {
+        for source in [
+            "#!/usr/bin/env node\nrun();\n",
+            "/// <reference types=\"node\" />\nexport const a = 1;\n",
+            "// A page.\n\"use client\";\nexport const a = 1;\n",
+            "/** @jsxImportSource preact */\nexport const a = 1;\n",
+        ] {
+            assert_eq!(loads_first(source), "", "{source}");
+        }
+        let source = "// Prices.\nimport { b } from \"./b\";\n";
+        assert_eq!(loads_first(source), "__dgfLoads(); ");
     }
 }

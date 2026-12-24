@@ -286,6 +286,71 @@ fn an_endless_loop_costs_only_its_own_process() {
     assert_eq!(verdicts(&report), verdicts(&one));
 }
 
+/// A module that a test imports as it runs loads once for its process, in the
+/// first test that needs it. The tests after that one notice its mutants too.
+#[test]
+fn a_module_that_a_test_imports_is_not_only_for_that_test() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-lazy");
+    install(root);
+    remove_sample_code(root);
+    // Called as the other module loads.
+    let shout = "export const shout = (text: string): string => text + \"!\";\n";
+    let words = "import { shout } from \"./shout\";\n\
+        const WORDS: Record<string, string> = { open: \"Open now\" };\n\
+        const LOUD = shout(\"open\");\n\
+        export const word = (key: string): string => WORDS[key] ?? LOUD;\n";
+    std::fs::write(root.join("src/shout.ts"), shout).unwrap();
+    std::fs::write(root.join("src/words.ts"), words).unwrap();
+    let import = "import { expect, it } from \"vitest\";\n";
+    let test = |key: &str, says: &str| {
+        format!(
+            "it(\"{key}\", async () => {{\n  \
+            const {{ word }} = await import(\"../src/words\");\n  \
+            expect(word(\"{key}\")).toBe(\"{says}\");\n}});\n"
+        )
+    };
+    let (open, shut) = (test("open", "Open now"), test("shut", "open!"));
+    let args = [
+        "src/words.ts",
+        "src/shout.ts",
+        "--min-complexity",
+        "1",
+        "--no-cache",
+    ];
+    let compare = || {
+        let (_, report) = run(root, &args);
+        let killed = |v: &&String| v.ends_with("\"killed\"");
+        assert_eq!(
+            verdicts(&report).iter().filter(killed).count(),
+            5,
+            "{report}"
+        );
+    };
+    let write = |file: &str, text: String| std::fs::write(root.join(file), text).unwrap();
+    write("tests/words.test.ts", format!("{import}{open}{shut}"));
+    compare();
+
+    // The same where test files share processes, which larger ones start: those
+    // load the module, and only the two small ones notice something.
+    write("tests/words.test.ts", format!("{import}{open}"));
+    write("tests/shut.test.ts", format!("{import}{shut}"));
+    for n in 0..8 {
+        let test = "async () => expect(await import(\"../src/words\")).toBeDefined()";
+        let text = format!(
+            "{import}it(\"loads {n}\", {test});\n// {}\n",
+            "-".repeat(4000)
+        );
+        write(&format!("tests/loads{n}.test.ts"), text);
+    }
+    let config = "export default { test: { isolate: false } };\n";
+    write("vitest.config.mjs", config.to_string());
+    compare();
+}
+
 /// Many survivors at once, with some among them that a test does notice in a
 /// new process: the verdicts are those of a run per mutant.
 #[test]
