@@ -75,7 +75,6 @@ pub fn fits(
         && shared().all(|test| {
             let mutants = pack.used[test] + 1;
             !single.contains(test)
-                && !reach.queuing.contains(test)
                 && mutants <= MOST_PER_TEST
                 && one_more(test, reach) * mutants as u32 <= MOST_TIME_PER_TEST
         })

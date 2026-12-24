@@ -10,6 +10,7 @@ Faster:
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`, on large test suites: the extra test runners start with one test file, where each ran every test first and was given up for good when that took over ten minutes. A run holds as many tests as its processes can do in 10 s each, where it was at most 200, so there are fewer runs.
 - `dgf mutate --run` on TypeScript and JavaScript: tests that have the same name in different test files are told apart. Mutants they reach share test runs like all others, where each was taken for one reached while modules load and got loads of whole test files. Reports call such a test `tests/a.test.ts > name`.
 - `dgf mutate --run`: of the mutants that need a test run of their own, the one whose tests take longest goes first. Started last, it kept the whole run waiting while the other processors had nothing to do.
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`: tests that queue a mock's next value (`mockReturnValueOnce` and the like) share test runs like all others. Each took one mutant per run, with a load of its test file every time. A test without a mutant in between uses up what a mutant left in the queue.
 
 Changed:
 
