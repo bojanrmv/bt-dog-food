@@ -244,6 +244,63 @@ fn what_a_mutant_leaves_behind_kills_no_other() {
     assert_eq!(outcome(&many, "open", 2, "* -> /"), "killed", "{many}");
 }
 
+/// A test that fails as the first of its process, whatever is on, kills no mutant
+/// it cannot see, and still kills the others.
+#[test]
+fn a_test_that_fails_only_at_first_kills_nothing_by_that() {
+    let Some(report) = report_of_unsteady("vitest-first", "!seen.warm") else {
+        return;
+    };
+    assert_eq!(outcome(&report, "twice", 2, "* -> /"), "killed", "{report}");
+}
+
+/// A test that passes only where another test file ran before in its process kills
+/// nothing when it runs without that one, and a note says so.
+#[test]
+fn a_test_that_needs_another_file_kills_nothing_without_it() {
+    let Some(report) = report_of_unsteady("vitest-lone", "true") else {
+        return;
+    };
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("when only their file runs"), "{report}");
+}
+
+/// The report on two functions, after a run without mutants in which their test
+/// passed. It fails later where `cold` holds, `seen.warm` being whether it ran
+/// before in the process. It cannot see the mutants of `area`: they survive.
+fn report_of_unsteady(name: &str, cold: &str) -> Option<serde_json::Value> {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return None;
+    }
+    let root = &repository_of(SAMPLE, name);
+    install(root);
+    remove_sample_code(root);
+    let code = "export const area = (a: number, b: number): number => a * b + 4;\n\
+        export const twice = (n: number): number => n * 2;\n";
+    // The run without mutants comes first, and passes.
+    let text = "import { existsSync, writeFileSync } from \"node:fs\";\n\
+        const ranBefore = existsSync(\"ran-before\");\n\
+        import { expect, it } from \"vitest\";\n\
+        import { area, twice } from \"../src/weak\";\n\
+        const seen = globalThis as { warm?: boolean };\n\
+        it(\"needs a warm process\", () => {\n  \
+        const cold = ranBefore && COLD;\n  \
+        seen.warm = true;\n  \
+        writeFileSync(\"ran-before\", \"\");\n  \
+        expect(area(3, 5)).toBeTypeOf(\"number\");\n  \
+        expect(twice(cold ? 0 : 3)).toBe(6);\n});\n";
+    std::fs::write(root.join("src/weak.ts"), code).unwrap();
+    let text = text.replace("COLD", cold);
+    std::fs::write(root.join("tests/weak.test.ts"), text).unwrap();
+    let (_, report) = run(root, &["src", "--min-complexity", "1", "--no-cache"]);
+    for change in ["* -> /", "+ -> -"] {
+        let found = outcome(&report, "area", 1, change);
+        assert_eq!(found, "survived", "{report}");
+    }
+    Some(report)
+}
+
 /// A loop that a mutant outside it makes endless blocks its test process: that
 /// one ends by itself, and the mutants of the other tests are none the worse.
 #[test]
@@ -349,6 +406,55 @@ fn a_module_that_a_test_imports_is_not_only_for_that_test() {
     let config = "export default { test: { isolate: false } };\n";
     write("vitest.config.mjs", config.to_string());
     compare();
+}
+
+/// A mutant that ends the test runner takes the turn of the test files after it:
+/// they get another one together, in a new one that stays, not a run for each of their mutants.
+#[test]
+fn a_runner_that_ends_costs_the_other_mutants_no_run_of_their_own() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-ends");
+    install(root);
+    remove_sample_code(root);
+    let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+    let ends = "const parts = [\"a\", \"b\"];\n\
+        if (parts.length > 5) process.kill(process.ppid, \"SIGKILL\");\n\
+        export const size = parts.length;\n";
+    write("src/ends.ts", ends);
+    let import = "import { expect, it } from \"vitest\";\n";
+    let test = "import { size } from \"../src/ends\";\n\
+        it(\"has a size\", () => expect(size).toBe(2));\n";
+    write("tests/ends.test.ts", &format!("{import}{test}"));
+    for n in 0..6 {
+        let values = (1..5).map(|i| format!("{} * {i}", n + 2));
+        let values: Vec<String> = values.collect();
+        let code = format!("export const list{n} = [{}];\n", values.join(", "));
+        write(&format!("src/list{n}.ts"), &code);
+        let all: Vec<String> = (1..5).map(|i| ((n + 2) * i).to_string()).collect();
+        let test = format!(
+            "{import}import {{ list{n} }} from \"../src/list{n}\";\n\
+            it(\"lists {n}\", () => expect(list{n}).toEqual([{}]));\n",
+            all.join(", ")
+        );
+        write(&format!("tests/list{n}.test.ts"), &test);
+    }
+    write(
+        "vitest.config.mjs",
+        "export default { test: { isolate: false } };\n",
+    );
+    let (_, report) = run(root, &["src", "--min-complexity", "1", "--no-cache"]);
+    let count = |verdict: &str| {
+        let found = verdicts(&report);
+        found.iter().filter(|v| v.ends_with(verdict)).count()
+    };
+    let counts = ["killed", "survived", "runtime-error"].map(|v| count(&format!("\"{v}\"")));
+    assert_eq!(counts, [25, 10, 2], "{report}");
+    // One for each mutant, and those of the search: 48.
+    let runs = report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs < 35, "{runs} test runs: {report}");
 }
 
 /// Many survivors at once, with some among them that a test does notice in a

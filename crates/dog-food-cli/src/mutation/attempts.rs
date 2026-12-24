@@ -101,6 +101,9 @@ pub struct Attempts {
     /// The ones that failed in a process where the test fails without a
     /// mutant too: only a new process can judge them.
     pub unsure: BTreeSet<(String, usize)>,
+    /// The same, with no other mutant on in that process before: the mutant's
+    /// failure, unless the test fails in a process of its own anyway.
+    pub alone: BTreeSet<(String, usize)>,
 }
 
 impl Attempts {
@@ -128,9 +131,11 @@ impl Attempts {
                 self.whole.insert(rest.to_string());
             }
             (_, Some(pair)) => {
-                if what == "unsure" {
-                    self.unsure.insert(pair.clone());
-                }
+                match what {
+                    "unsure" => self.unsure.insert(pair.clone()),
+                    "alone" => self.alone.insert(pair.clone()),
+                    _ => false,
+                };
                 self.add(what, pair);
             }
             _ => {}
@@ -143,7 +148,16 @@ impl Attempts {
         self.leaking.extend(later.leaking);
         self.whole.extend(later.whole);
         self.unsure.extend(later.unsure);
+        self.alone.extend(later.alone);
         self.trying = later.trying;
+    }
+
+    /// Settles the ones that failed `alone`: only a new process can judge those of
+    /// a test that is not `sound`, which fails in a process of its own.
+    pub fn settle_alone(&mut self, sound: impl Fn(&str) -> bool) {
+        let alone = std::mem::take(&mut self.alone);
+        let unsound = alone.into_iter().filter(|(test, _)| !sound(test));
+        self.unsure.extend(unsound);
     }
 
     fn add(&mut self, what: &str, pair: (String, usize)) {
@@ -197,6 +211,15 @@ mod tests {
         let pair = ("a".to_string(), 1);
         assert_eq!(attempts.ended.get(&pair), Some(&false));
         assert!(attempts.unsure.contains(&pair) && attempts.trying.is_empty());
+    }
+
+    #[test]
+    fn a_failure_alone_counts_where_the_test_passes_by_itself() {
+        let mut attempts = Attempts::read("try\ta\t1\nalone\ta\t1\ntry\tb\t2\nalone\tb\t2\n");
+        assert!(attempts.trying.is_empty() && attempts.unsure.is_empty());
+        attempts.settle_alone(|test| test == "a");
+        assert_eq!(attempts.unsure, [("b".to_string(), 2)].into());
+        assert!(!attempts.ended[&("a".to_string(), 1)]);
     }
 
     #[test]
