@@ -178,6 +178,43 @@ fn a_run_skips_the_tests_it_is_not_for() {
 }
 
 #[test]
+fn a_mocks_queued_value_does_not_reach_another_mutant() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-queue");
+    install(root);
+    // A mutant that asks less often leaves a queued answer to the next attempt.
+    let code = "export const ask = (get: () => number, n: number): number =>\n  \
+        n > 2 ? get() + get() * n : 0;\n\
+        export const once = (get: () => number, n: number): number => get() - n;\n\
+        export const label = (get: () => number, n: number): string =>\n  \
+        n >= 1 ? \"some\" : `${get()}`;\n";
+    let text = "import { expect, it, vi } from \"vitest\";\n\
+        import { ask, label, once } from \"../src/queue\";\n\
+        const get = vi.fn(() => 1);\n\
+        it(\"asks twice\", () => {\n  \
+        get.mockReturnValueOnce(5).mockReturnValueOnce(7);\n  \
+        expect(ask(get, 3)).toBe(26);\n});\n\
+        it(\"asks once\", () => expect(once(get, 4)).toBe(-3));\n\
+        it(\"does not ask\", () => expect(label(get, 1)).toBeTypeOf(\"string\"));\n\
+        it(\"queues in vain\", () => {\n  \
+        get.mockReturnValueOnce(2);\n  \
+        expect(label(get, 0)).toBe(\"2\");\n});\n";
+    std::fs::write(root.join("src/queue.ts"), code).unwrap();
+    std::fs::write(root.join("tests/queue.test.ts"), text).unwrap();
+    let args = ["src/queue.ts", "--min-complexity", "1", "--no-cache"];
+    let (_, many) = run(root, &args);
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    assert_eq!(verdicts(&many), verdicts(&one));
+    assert!(many["tally"]["killed"].as_u64().unwrap() > 6, "{many}");
+    assert!(many["tally"]["survived"].as_u64().unwrap() > 0, "{many}");
+    let runs = |report: &serde_json::Value| report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs(&many) * 3 < runs(&one), "{many}");
+}
+
+#[test]
 fn mutation_runs_on_a_vitest_package() {
     if !has_tools() {
         eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");

@@ -403,6 +403,24 @@ impl Reach {
         each.into_iter().map(|(_, again)| again).sum()
     }
 
+    /// The test files with a test that queues a mock's next value.
+    fn queuing_homes(&self) -> BTreeSet<&String> {
+        let homes = self.queuing.iter().filter_map(|test| self.home.get(test));
+        homes.collect()
+    }
+
+    /// The tests that share a run with no other mutated test of their file. A
+    /// runner that repeats tests uses up what a test queued and left behind,
+    /// but not where one cannot repeat (the ones in `repeating`).
+    fn leaky<'r>(&'r self, repeating: Option<&'r BTreeSet<String>>) -> BTreeSet<&'r String> {
+        let Some(single) = repeating else {
+            return self.queuing.iter().collect();
+        };
+        let homes = self.queuing_homes();
+        let queues = |test: &&String| self.home.get(*test).is_some_and(|h| homes.contains(h));
+        single.iter().filter(queues).collect()
+    }
+
     /// Where some tests have fixtures that take long to build: the others.
     fn without_slow_fixtures(&self) -> Option<BTreeSet<String>> {
         let slow = |test: &&String| self.again.get(*test).is_some_and(|a| *a >= SLOW_FIXTURES);
@@ -2316,7 +2334,8 @@ fn next_tests(
         let cost = |t: &String| {
             let time = reach.times.get(t).copied().unwrap_or_default();
             let shared = alone.is_some_and(|alone| !alone.contains(t));
-            let queues = if reach.queuing.contains(t) {
+            // Where a test can repeat, the runner uses up what it left behind.
+            let queues = if reach.queuing.contains(t) && !reach.again.contains_key(t) {
                 NEEDS_A_PACK
             } else {
                 Duration::ZERO
@@ -2596,6 +2615,7 @@ fn pack(
 ) -> Vec<Pack> {
     let mut ordered = mutants.to_vec();
     ordered.sort_by_key(|id| std::cmp::Reverse(planned[id].len()));
+    let leaky = reach.leaky(repeating);
     let mut packs: Vec<Pack> = Vec::new();
     for id in ordered {
         let tests = &planned[&id];
@@ -2605,7 +2625,7 @@ fn pack(
                     Some(single) => attempts::fits(p, tests, reach, single, room),
                     None => tests.iter().all(|t| !p.used.contains_key(t)),
                 }
-                && keeps_leaks_out(p, tests, reach)
+                && keeps_leaks_out(p, tests, reach, &leaky)
         };
         let index = match packs.iter_mut().position(|p| fits(&p)) {
             Some(index) => index,
@@ -2621,17 +2641,22 @@ fn pack(
 
 /// Whether `tests` can join `pack` without a test that can leave state behind
 /// running next to another mutated test of its home.
-fn keeps_leaks_out(pack: &Pack, tests: &BTreeSet<String>, reach: &Reach) -> bool {
-    if reach.queuing.is_empty() {
+fn keeps_leaks_out(
+    pack: &Pack,
+    tests: &BTreeSet<String>,
+    reach: &Reach,
+    leaky: &BTreeSet<&String>,
+) -> bool {
+    if leaky.is_empty() {
         return true;
     }
     tests.iter().all(|test| {
         let home = reach.home.get(test);
         let mut neighbours = pack.used.keys().filter(|u| reach.home.get(*u) == home);
-        if reach.queuing.contains(test) {
+        if leaky.contains(test) {
             neighbours.next().is_none()
         } else {
-            !neighbours.any(|u| reach.queuing.contains(u))
+            !neighbours.any(|u| leaky.contains(u))
         }
     })
 }
@@ -3725,6 +3750,25 @@ mod tests {
         for id in [2, 3, 4] {
             assert_eq!(after.by_mutant[&id], set(all));
         }
+    }
+
+    #[test]
+    fn a_test_that_queues_mocks_shares_runs_where_tests_repeat() {
+        let mut reach = reach(&[(0, &["q"]), (1, &["q"]), (2, &["a"]), (3, &["a"])]);
+        for test in ["q", "a"] {
+            reach.home.insert(test.into(), "s.spec.ts".into());
+        }
+        reach.queuing.insert("q".into());
+        let packs = |single: &[&str]| {
+            let single = set(single);
+            pack(&[0, 1, 2, 3], &reach, 100, Some(&single)).0.len()
+        };
+        assert_eq!(packs(&[]), 1);
+        // One that cannot repeat has the file to itself, with one mutant.
+        assert_eq!(packs(&["q"]), 3);
+        assert_eq!(packs(&["a"]), 3, "it may get what q left behind");
+        let same_mutants = pack(&[0, 1, 2, 3], &reach, 100, None).0.len();
+        assert_eq!(same_mutants, 4, "no repeats, one mutant for each test");
     }
 
     #[test]

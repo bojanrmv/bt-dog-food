@@ -1518,6 +1518,14 @@ impl Engine for NodeTests {
             env.push(("DGF_ATTEMPTS", path(&plan)));
             env.push(("DGF_ATTEMPTED", path(&attempted)));
             env.push(("DGF_WHOLE", self.whole_list()));
+            env.push((
+                "DGF_GUARDED",
+                reach
+                    .queuing_homes()
+                    .into_iter()
+                    .map(|home| format!("{home}\n"))
+                    .collect(),
+            ));
         } else {
             env.push(("DGF_PLAN", path(&plan)));
         }

@@ -16,6 +16,12 @@
 // mutant on too, nothing is said but "whole" and the test, and dgf has its file
 // run whole from then on: the files in DGF_WHOLE, a line each.
 //
+// Where tests of a file queue a mock's next value (DGF_GUARDED, a line for each
+// file), a mutant can leave that value for whatever runs next. There a test also
+// runs with no mutant on before each mutant, until it passes: that uses the
+// leftovers up, and only then the next failure can be the mutant's. A file with
+// one mutant on one test needs none of that.
+//
 // A test is known by its name, and by "file > name" where tests of other files
 // have that name too: DGF_SHARED is a JSON file with those names and the folder
 // the files are in.
@@ -59,7 +65,11 @@ function inPackage(path) {
   return inside ? forward(path).slice(shared.root.length + 1) : forward(path);
 }
 
-const whole = (control.DGF_WHOLE ?? '').split('\n').filter(Boolean).map((file) => `/${slashes(file)}`);
+const listed = (files) => (files ?? '').split('\n').filter(Boolean).map((file) => `/${slashes(file)}`);
+const holds = (list, file) => list.some((name) => slashes(file.filepath).endsWith(name));
+const whole = listed(control.DGF_WHOLE);
+const guarded = listed(control.DGF_GUARDED);
+const MOST_LEFTOVERS = 3;
 
 // The tests of a file or a suite, those of the suites in it too.
 const testsIn = (tasks) => tasks.flatMap((task) => (task.type === 'suite' ? testsIn(task.tasks) : [task]));
@@ -71,7 +81,7 @@ function runOnly(file, wanted) {
   const tests = testsIn(file.tasks);
   const asked = tests.filter((test) => wanted(nameOf(test)));
   const never = asked.length === 0 || asked.length === tests.length;
-  if (never || whole.some((name) => slashes(file.filepath).endsWith(name))) return false;
+  if (never || holds(whole, file)) return false;
   if (asked.some((test) => test.repeats || test.fails)) return false;
   const keep = new Set(asked);
   const skip = (tasks) => {
@@ -103,7 +113,9 @@ class Attempts {
     this.name = nameOf(test);
     this.queue = [...queue];
     this.first = true;
-    this.take();
+    this.guarded = test.file.dgfGuarded && !test.repeats && !test.fails;
+    if (this.guarded) this.current = { guard: 1 };
+    else this.take();
   }
 
   valueOf() {
@@ -134,15 +146,40 @@ class Attempts {
   }
 
   end(passed) {
-    const { id, suspect, first: only } = this.current;
+    const { id, suspect, first: only, guard } = this.current;
     const first = this.first;
     this.running = this.first = false;
+    if (guard) return this.used(passed, suspect, guard);
+    if (this.guarded) return this.guard(passed, id);
     if (id === undefined) return this.checked(passed, suspect, only);
     if (passed) {
       this.note('pass', id);
       return this.take();
     }
     this.failed(id, first);
+  }
+
+  // After a mutant's attempt: its leftovers go before the next one's.
+  guard(passed, id) {
+    if (passed) this.note('pass', id);
+    if (passed && this.queue.length === 0) return this.take();
+    this.current = { guard: 1, suspect: passed ? undefined : id };
+  }
+
+  // After an attempt with no mutant on.
+  used(passed, suspect, guard) {
+    if (passed) {
+      this.sound = true;
+      if (suspect !== undefined) this.fail(suspect);
+      return this.take();
+    }
+    if (guard < MOST_LEFTOVERS) {
+      this.current = { guard: guard + 1, suspect };
+      return undefined;
+    }
+    this.note(this.test.file.dgfPart && !this.sound ? 'whole' : 'leak');
+    this.queue = [];
+    return this.take();
   }
 
   failed(id, first) {
@@ -178,7 +215,11 @@ class Attempts {
 class Repeating extends Base {
   onCollected(files) {
     if (queues.size > 0) {
-      for (const file of files) file.dgfPart = runOnly(file, (name) => queues.has(name));
+      for (const file of files) {
+        file.dgfPart = runOnly(file, (name) => queues.has(name));
+        const mutants = testsIn(file.tasks).flatMap((test) => queues.get(nameOf(test)) ?? []);
+        file.dgfGuarded = mutants.length > 1 && holds(guarded, file);
+      }
     }
     return super.onCollected?.(files);
   }
