@@ -1,7 +1,7 @@
 
 
 // Added by dog-food (dgf mutate --run) in the mutation sandbox only.
-// DGF_MUTANT: one active mutant · DGF_ALONE: one per process · DGF_PLAN: "test<TAB>id:limit" lines · DGF_ACTIVATED: file for the ones that took effect · DGF_REACH: folder for reach records · DGF_SHARED: file with the names that tests of several files have · DGF_CONTROL: file with these, per run
+// DGF_MUTANT: the active mutant, or several with commas between · DGF_ALONE: one per process · DGF_PLAN: "test<TAB>id:limit" lines · DGF_ACTIVATED: file for the ones that took effect · DGF_REACH: folder for reach records · DGF_SHARED: file with the names that tests of several files have · DGF_CONTROL: file with these, per run
 function __dgfIs(id) {
   const g = globalThis;
   const s = g.__dgfState || (g.__dgfState = __dgfLoad(g));
@@ -25,6 +25,11 @@ function __dgfIs(id) {
     if (on && s.activated) __dgfHit(s, test, id);
     return on;
   }
+  if (s.many) {
+    const on = s.many.has(id);
+    if (on) __dgfHit(s, test, id);
+    return on;
+  }
   return s.active === id;
 }
 
@@ -44,14 +49,14 @@ function __dgfHit(s, test, id) {
     const key = test + "\t" + id;
     if (!s.on.has(key)) {
       s.on.add(key);
-      s.fs.appendFileSync(s.activated, key + "\n");
+      if (s.activated) s.fs.appendFileSync(s.activated, key + "\n");
     }
   }
   if (++s.count > s.limits.get(test)) {
     const stopped = test + "\t" + id + "\tendless";
     if (!s.on.has(stopped)) {
       s.on.add(stopped);
-      s.fs.appendFileSync(s.activated, stopped + "\n");
+      if (s.activated) s.fs.appendFileSync(s.activated, stopped + "\n");
     }
     throw new Error("dog-food stopped a loop that this mutant made endless");
   }
@@ -83,7 +88,8 @@ function __dgfLoad(g) {
   // dog-food's own runner has given this process its mutant.
   const own = env.DGF_ALONE ? g.__dgfAlone : env.DGF_MUTANT;
   const active = own === undefined ? -1 : Number(own);
+  const many = String(own).includes(",") ? new Set(own.split(",").map(Number)) : undefined;
   // Tests of these names are known by their file as well.
   const shared = env.DGF_SHARED && fs ? JSON.parse(String(fs.readFileSync(env.DGF_SHARED, "utf8"))) : { root: "", names: [] };
-  return { root: shared.root, shared: new Set(shared.names), active, plan, limits, reach, hits, seen: new Map(), on: new Set(), activated: env.DGF_ACTIVATED, fs };
+  return { root: shared.root, shared: new Set(shared.names), active, many, plan, limits, reach, hits, seen: new Map(), on: new Set(), activated: env.DGF_ACTIVATED, fs };
 }

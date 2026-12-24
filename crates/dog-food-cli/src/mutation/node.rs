@@ -18,7 +18,7 @@ use super::attempts::Attempts;
 use super::exec::{self, error_location, fresh_folder, lines_of, write_plan, Located};
 use super::names::Names;
 use super::sandbox::FileMutants;
-use super::together::Loads;
+use super::together::{self, Load, Loads};
 use super::types::{self, TypeCheck};
 use super::warm::{self, Started, Warm, WarmRun};
 use super::{
@@ -89,7 +89,7 @@ pub struct NodeTests {
 }
 
 /// What a run says it needs dgf's own Vitest runner for.
-const OWN_RUNNER: [&str; 2] = ["DGF_ATTEMPTS", "DGF_ALONE"];
+const OWN_RUNNER: [&str; 4] = ["DGF_ATTEMPTS", "DGF_ALONE", "DGF_ONLY", "DGF_FAILING"];
 
 /// The test files a run narrowed to the mutated files takes.
 #[derive(Debug, PartialEq, Eq)]
@@ -1405,10 +1405,54 @@ impl Engine for NodeTests {
         self.confirms_together() && !self.shares.load(Ordering::Relaxed)
     }
 
+    fn crowd(
+        &self,
+        mutants: &[usize],
+        tests: Option<&BTreeSet<String>>,
+        reach: &Reach,
+        limit: Duration,
+        tag: &str,
+        stops: bool,
+    ) -> Result<Option<SoloRun>, String> {
+        if !self.repeats_tests() {
+            return Ok(None);
+        }
+        let folder = fresh_folder(&self.sandbox, tag)?;
+        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let on: Vec<String> = mutants.iter().map(usize::to_string).collect();
+        let mut env = vec![
+            ("DGF_MUTANT", on.join(",")),
+            ("DGF_ACTIVATED", path("activated.txt")),
+        ];
+        if let Some(tests) = tests {
+            std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
+                .map_err(|err| err.to_string())?;
+            env.push(("DGF_ONLY", path("only.json")));
+            env.push(("DGF_WHOLE", self.whole_list()));
+        }
+        if stops {
+            std::fs::write(
+                path("failing.json"),
+                serde_json::json!(reach.failing).to_string(),
+            )
+            .map_err(|err| err.to_string())?;
+            env.push(("DGF_FAILING", path("failing.json")));
+        }
+        let files = tests.map_or(Vec::new(), |tests| self.files_for(tests, reach));
+        let (status, report) = self.run(&files, &env, limit, &folder)?;
+        let took_effect = std::fs::read_to_string(path("activated.txt")).unwrap_or_default();
+        let results = TestResults {
+            activated: Some(exec::Noted::read(&took_effect).activated),
+            ..TestResults::of(report.outcome)
+        };
+        Ok(Some((status, results)))
+    }
+
     fn load_alone(
         &self,
-        loads: &[(String, usize)],
-        tests: &HashMap<usize, &BTreeSet<String>>,
+        loads: &[Load],
+        reach: &Reach,
+        _jobs: usize,
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {
@@ -1417,17 +1461,29 @@ impl Engine for NodeTests {
         // Each load takes a line of the plan, by making its folder in `taken`.
         let lines: String = loads
             .iter()
-            .map(|(file, id)| format!("{file}\t{id}\n"))
+            .map(|(file, ids)| {
+                let ids: Vec<String> = ids.iter().map(usize::to_string).collect();
+                format!("{file}\t{}\n", ids.join(","))
+            })
+            .collect();
+        let ids = loads.iter().filter_map(|(_, ids)| ids.first());
+        let tests: HashMap<usize, &BTreeSet<String>> = ids
+            .filter_map(|id| Some((*id, together::needed(*id, reach)?)))
             .collect();
         std::fs::create_dir_all(path("taken"))
             .and_then(|()| std::fs::write(path("alone.txt"), lines))
             .and_then(|()| std::fs::write(path("tests.json"), serde_json::json!(tests).to_string()))
+            .and_then(|()| {
+                let failing = serde_json::json!(reach.failing).to_string();
+                std::fs::write(path("failing.json"), failing)
+            })
             .map_err(|err| err.to_string())?;
         let env = [
             ("DGF_ALONE", path("alone.txt")),
             ("DGF_ALONE_TAKEN", path("taken")),
             ("DGF_ALONE_SAID", path("said.txt")),
             ("DGF_ALONE_TESTS", path("tests.json")),
+            ("DGF_FAILING", path("failing.json")),
             ("DGF_WHOLE", self.whole_list()),
         ];
         let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();

@@ -18,10 +18,12 @@ mod attempts;
 mod build;
 pub mod cache;
 mod check;
+mod crowd;
 mod dotnet;
 mod evidence;
 mod exec;
 mod keep;
+mod loading;
 pub mod log;
 pub mod meter;
 mod names;
@@ -351,6 +353,8 @@ pub struct Reach {
     pub outside_files: HashMap<usize, BTreeSet<String>>,
     /// Where each test lives: its test project (C#) or test file (TypeScript).
     pub home: HashMap<String, String>,
+    /// Where each mutant's code is.
+    pub sites: HashMap<usize, crowd::Site>,
     /// Each test's source files, relative to the repository, when known.
     pub files: HashMap<String, Vec<String>>,
     /// Tests that fail with no mutant active: left out of every decision.
@@ -389,6 +393,22 @@ pub struct Reach {
 const SLOW_FIXTURES: Duration = Duration::from_millis(100);
 
 impl Reach {
+    /// What a test runs with when little runs: its test file (TypeScript), or
+    /// its class (C#).
+    fn part_of(&self, test: &str) -> Option<String> {
+        let home = self.home.get(test)?;
+        Some(match self.whole_homes {
+            true => home.replace('\\', "/"),
+            false => dotnet::class_of_test(test),
+        })
+    }
+
+    /// The tests of `parts`.
+    fn tests_of(&self, parts: &[String]) -> BTreeSet<String> {
+        let own = |test: &&String| self.part_of(test).is_some_and(|part| parts.contains(&part));
+        self.home.keys().filter(own).cloned().collect()
+    }
+
     /// What the fixtures of `tests` take, where the test framework tells. The
     /// tests of a collection share theirs, and have the same time for it.
     fn fixtures_of(&self, tests: &[&String]) -> Duration {
@@ -795,6 +815,13 @@ pub enum Round {
     Mutated,
 }
 
+/// Mutants to try all at once, and the tests that can notice them, where the
+/// engine knows those better than their test files say.
+pub struct Batch {
+    pub mutants: Vec<usize>,
+    pub tests: Option<BTreeSet<String>>,
+}
+
 /// What a language needs to provide.
 pub trait Engine: Sync {
     /// Builds the sandbox.
@@ -888,19 +915,47 @@ pub trait Engine: Sync {
         false
     }
 
+    /// Those of `mutants`, which are reached outside any test, for which one new
+    /// process with many of them on from its start ([`Engine::crowd`]) is quicker
+    /// than one for each of them. None where nothing tells which took effect.
+    fn batches(&self, mutants: &[usize], _reach: &Reach, _jobs: usize) -> Vec<Batch> {
+        let enough = self.confirms_together() && mutants.len() >= loading::FEWEST;
+        let all = || Batch {
+            mutants: mutants.to_vec(),
+            tests: None,
+        };
+        enough.then(all).into_iter().collect()
+    }
+
     /// Whether, besides, every test file loads its modules itself in any run, so
     /// that the run without mutants told all the files that load a mutant.
     fn loads_apart(&self) -> bool {
         false
     }
 
+    /// One run with all of `mutants` on from the start, of `tests` or of every
+    /// test, which also says which of them took effect; `None` where a run
+    /// takes one mutant. `stops`: a test file is over once a test of it failed.
+    fn crowd(
+        &self,
+        _mutants: &[usize],
+        _tests: Option<&BTreeSet<String>>,
+        _reach: &Reach,
+        _limit: Duration,
+        _tag: &str,
+        _stops: bool,
+    ) -> Result<Option<SoloRun>, String> {
+        Ok(None)
+    }
+
     /// Loads test files in one run, each load in a process of its own with its
-    /// mutant on from the start; what came of them, however the run ended. A
-    /// mutant in `tests` needs only those of its files.
+    /// mutants on from the start; what came of them, however the run ended. A
+    /// mutant that tests reach needs only those of its files.
     fn load_alone(
         &self,
-        _loads: &[(String, usize)],
-        _tests: &HashMap<usize, &BTreeSet<String>>,
+        _loads: &[together::Load],
+        _reach: &Reach,
+        _jobs: usize,
         _limit: Duration,
         _tag: &str,
     ) -> Result<together::Loads, String> {
@@ -1564,6 +1619,7 @@ fn run_language(
         types.finish(budget, result);
     }
     reach.first = earlier.killer;
+    reach.sites = sites(&prepared.files);
     let engine = prepared.engine.as_ref();
     let skipped = skip_passed(&mut reach, earlier.passed, scope, engine, result);
     let tested = Instant::now();
@@ -2076,7 +2132,12 @@ fn test_mutants(
     let confirmed = together::confirm(engine, &survivors, reach, options, result)?;
     keep(result, &killers);
     solo.retain(|id| !confirmed.contains(id));
-    let left: Vec<usize> = solo.iter().copied().collect();
+    // One whose test did not end would keep the others from an answer.
+    let left: Vec<usize> = solo
+        .iter()
+        .filter(|id| !stuck.contains(id))
+        .copied()
+        .collect();
     let decided = together::modules(engine, &left, reach, options, result, &mut killers)?;
     keep(result, &killers);
     solo.retain(|id| !decided.contains(id));
@@ -2282,6 +2343,16 @@ fn solo_result(
     }
     result.outcomes.insert(id, outcome);
     Some(killed_by)
+}
+
+fn sites(files: &[FileMutants]) -> HashMap<usize, crowd::Site> {
+    let of = |file: &FileMutants| {
+        let path = file.relative.to_string_lossy().replace('\\', "/");
+        let sites = file.mutants.iter();
+        let sites = sites.map(|m| (m.id, (path.clone(), m.site_start..m.site_end)));
+        sites.collect::<Vec<_>>()
+    };
+    files.iter().flat_map(of).collect()
 }
 
 /// Records which tests reach each mutant, then packs them (or, with

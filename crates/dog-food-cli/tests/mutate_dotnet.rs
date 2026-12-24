@@ -288,6 +288,67 @@ fn mutation_runs_in_sets_on_xunit_v3() {
     assert_eq!(outcomes, ["survived", "killed"], "{build}");
 }
 
+/// Mutants of a static constructor are on together in one process, with the
+/// verdicts of a process for each: the test that notices one may be in any class.
+#[test]
+fn mutants_of_code_that_runs_once_are_tried_together() {
+    if !has_tools() {
+        eprintln!("skipped: needs git and a .NET 10 SDK (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "dotnet-together");
+    let mut fields = String::from("Width");
+    let mut values = String::from("        Width = start - 5;\n");
+    for n in 0..24 {
+        fields += &format!(", R{n}");
+        values += &format!("        R{n} = start + {};\n", n + 1);
+    }
+    let code = format!(
+        "namespace Shop;\n\npublic static class Rates\n{{\n    \
+        public static readonly int {fields};\n\n    static Rates()\n    {{\n        \
+        var start = System.Environment.ProcessorCount * 0;\n{values}    }}\n}}\n"
+    );
+    let tests = "namespace Shop.Tests;\n\n\
+        public class RatesTests\n{\n    \
+        [Fact]\n    public void There_is_a_low_rate() => Assert.InRange(Rates.R0, -9, 9);\n\n    \
+        [Fact]\n    public void It_takes_long() => System.Threading.Thread.Sleep(3100);\n}\n\n\
+        public class WidthTests\n{\n    \
+        [Fact]\n    public void It_is_below_zero() => Assert.True(Rates.Width < 0);\n}\n";
+    // Only this code, and the tests of one project.
+    for folder in ["src/Shop", "tests/Shop.Tests"] {
+        for file in std::fs::read_dir(root.join(folder)).unwrap().flatten() {
+            if file.path().extension().is_some_and(|e| e == "cs") {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+        }
+    }
+    std::fs::write(root.join("src/Shop/Rates.cs"), code).unwrap();
+    std::fs::write(root.join("tests/Shop.Tests/RatesTests.cs"), tests).unwrap();
+    let args = [
+        "--min-complexity",
+        "1",
+        "--no-cache",
+        "--jobs",
+        "2",
+        "--exclude-test-project",
+        EXCLUDE_ACCEPTANCE,
+        "--exclude-test-project",
+        "**/*.NUnit.Tests.csproj",
+    ];
+    let (_, many) = run(root, &args);
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    let outcomes = |report: &Value| -> Vec<String> {
+        let all = verdicts(report).into_iter();
+        all.map(|(mutant, outcome)| format!("{mutant} {outcome}"))
+            .collect()
+    };
+    assert_eq!(outcomes(&many), outcomes(&one));
+    assert_eq!(outcome(&many, "Rates.Rates", 10, "- -> +"), "killed");
+    assert!(many["tally"]["survived"].as_u64().unwrap() > 22, "{many}");
+    let runs = |report: &Value| report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs(&many) < runs(&one), "{many}");
+}
+
 #[test]
 fn mutation_runs_on_a_dotnet_solution() {
     if !has_tools() {

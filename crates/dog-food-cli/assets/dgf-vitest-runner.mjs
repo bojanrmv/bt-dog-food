@@ -26,9 +26,17 @@
 // have that name too: DGF_SHARED is a JSON file with those names and the folder
 // the files are in.
 //
+// DGF_ONLY: a JSON file with the only tests to run, for a run that tries nothing.
+//
+// DGF_FAILING: a JSON file with the tests that fail without a mutant. Any other
+// failure says what the run is for, so the rest of that test file is skipped: a
+// mutant that keeps many tests waiting costs one time limit, not one for each.
+//
 // With DGF_ALONE it runs mutants alone, many in one run: "file<TAB>id" lines,
 // one for each load of a test file, which takes the first line nobody took (a
-// folder in DGF_ALONE_TAKEN) and has that mutant on from the start.
+// folder in DGF_ALONE_TAKEN) and has that mutant on from the start. A line can
+// have several mutants ("1,2,3"), which are on together; then "on", the mutant
+// and the file say which of them took effect.
 // DGF_ALONE_SAID: "pass" or "fail", the mutant and the test, and "end", the
 // mutant and the file when the load came to its end. DGF_ALONE_TESTS: a JSON file
 // with the tests each mutant needs; one that is not there needs all of its files.
@@ -212,8 +220,26 @@ class Attempts {
   }
 }
 
-class Repeating extends Base {
+const only = control.DGF_ONLY && new Set(JSON.parse(readFileSync(control.DGF_ONLY, 'utf8')));
+
+const failing = control.DGF_FAILING && new Set(JSON.parse(readFileSync(control.DGF_FAILING, 'utf8')));
+
+// Skips the tests of a file that come after one a mutant failed.
+class Stopping extends Base {
+  onBeforeRunTask(test) {
+    if (test.file.dgfNoticed) test.mode = 'skip';
+    return super.onBeforeRunTask?.(test);
+  }
+
+  onAfterRunTask(test) {
+    if (failing && test.result?.state === 'fail' && !failing.has(nameOf(test))) test.file.dgfNoticed = true;
+    return super.onAfterRunTask?.(test);
+  }
+}
+
+class Repeating extends Stopping {
   onCollected(files) {
+    if (only) files.forEach((file) => runOnly(file, (name) => only.has(name)));
     if (queues.size > 0) {
       for (const file of files) {
         file.dgfPart = runOnly(file, (name) => queues.has(name));
@@ -258,7 +284,7 @@ function take(path) {
     if (!id || !slashes(path).endsWith(`/${slashes(file)}`)) continue;
     try {
       mkdirSync(`${control.DGF_ALONE_TAKEN}/${index}`);
-      return { file, id: Number(id) };
+      return { file, ids: id.split(',').map(Number) };
     } catch {
       // Another load took it.
     }
@@ -266,17 +292,17 @@ function take(path) {
   return undefined;
 }
 
-class Alone extends Base {
+class Alone extends Stopping {
   // The first thing that happens to a test file, before its imports.
   onCollectStart(file) {
     // Not a process of its own: what ran before could hide the mutant.
     if (globalThis.__dgfAlone === undefined) this.load = take(file.filepath);
-    globalThis.__dgfAlone = this.load?.id ?? -1;
+    globalThis.__dgfAlone = this.load?.ids.join(',') ?? -1;
     return super.onCollectStart?.(file);
   }
 
   onCollected(files) {
-    const needed = this.load && JSON.parse(readFileSync(control.DGF_ALONE_TESTS, 'utf8'))[this.load.id];
+    const needed = this.load && JSON.parse(readFileSync(control.DGF_ALONE_TESTS, 'utf8'))[this.load.ids[0]];
     if (needed) {
       const tests = new Set(needed);
       for (const file of files) runOnly(file, (name) => tests.has(name));
@@ -285,7 +311,11 @@ class Alone extends Base {
   }
 
   say(what, name) {
-    if (this.load) appendFileSync(control.DGF_ALONE_SAID, `${what}\t${this.load.id}\t${name}\n`);
+    this.sayOf(this.load?.ids ?? [], what, name);
+  }
+
+  sayOf(ids, what, name) {
+    if (ids.length > 0) appendFileSync(control.DGF_ALONE_SAID, ids.map((id) => `${what}\t${id}\t${name}\n`).join(''));
   }
 
   async onAfterRunTask(test) {
@@ -296,6 +326,10 @@ class Alone extends Base {
 
   async onAfterRunFiles(files) {
     await super.onAfterRunFiles?.(files);
+    if (this.load?.ids.length > 1) {
+      const on = new Set([...(globalThis.__dgfState?.on ?? [])].map((key) => Number(key.split('\t')[1])));
+      this.sayOf(this.load.ids.filter((id) => on.has(id)), 'on', this.load.file);
+    }
     if (this.load && files.every((file) => file.result?.state === 'pass')) this.say('end', this.load.file);
   }
 }

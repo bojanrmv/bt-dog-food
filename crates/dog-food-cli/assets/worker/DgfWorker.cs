@@ -454,7 +454,7 @@ namespace DogFood.Worker
             {
                 protocol.WriteLine("result\t" + result.Name + "\t" + (result.Passed ? "passed" : "failed") + "\t" + result.Milliseconds + "\t" + result.File + "\t" + result.Setup + "\t" + (result.Setup.HasValue ? result.Own : (long?)null));
             }
-            foreach (var pair in recorder.Activated)
+            foreach (var pair in recorder.Activated.Concat(Switches.OnTogether.Select(id => "\t" + id)))
             {
                 protocol.WriteLine("activated\t" + pair);
             }
@@ -854,15 +854,19 @@ namespace DogFood.Worker
     internal static class Switches
     {
         private static readonly int[] Signal = new int[64];
-        private static readonly object[] State = new object[8];
+        private static readonly object[] State = new object[9];
+        /// What a switch reads first: 0, or 2 where several mutants are on together and it has to look further.
+        private static readonly int Usual = (Environment.GetEnvironmentVariable("DGF_MUTANT") ?? "").Contains(',') ? 2 : 0;
 
-        /// Before the tests load. A worker started with one mutant on keeps it on.
+        /// Before the tests load. A worker started with mutants on keeps them on.
         public static void Share()
         {
             int id;
             Signal[1] = int.TryParse(Environment.GetEnvironmentVariable("DGF_MUTANT"), out id) ? id : -1;
+            Signal[0] = Usual;
             Signal[2] = -1;
             Signal[33] = int.MaxValue;
+            State[8] = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
             State[4] = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
             AppDomain.CurrentDomain.SetData("DgfSignal", Signal);
             AppDomain.CurrentDomain.SetData("DgfState", State);
@@ -871,7 +875,7 @@ namespace DogFood.Worker
         public static void Record(string folder)
         {
             State[2] = folder;
-            Volatile.Write(ref Signal[0], folder == null ? 0 : 1);
+            Volatile.Write(ref Signal[0], folder == null ? Usual : 1);
         }
 
         /// `mutants` are all the plan has; `plan` changes when a test's next one takes its turn.
@@ -926,6 +930,10 @@ namespace DogFood.Worker
 
         public static System.Collections.Concurrent.ConcurrentDictionary<int, bool> Pending =>
             (System.Collections.Concurrent.ConcurrentDictionary<int, bool>)State[4];
+
+        /// Those of several mutants on together that took effect, in whatever test.
+        public static IEnumerable<int> OnTogether =>
+            ((System.Collections.Concurrent.ConcurrentDictionary<int, bool>)State[8]).Keys;
 
         public static string Reach => State[2] as string;
     }

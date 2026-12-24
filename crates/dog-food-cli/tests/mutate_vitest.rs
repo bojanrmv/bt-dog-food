@@ -214,6 +214,62 @@ fn a_mocks_queued_value_does_not_reach_another_mutant() {
     assert!(runs(&many) * 3 < runs(&one), "{many}");
 }
 
+/// Many survivors at once, with some among them that a test does notice in a
+/// new process: the verdicts are those of a run per mutant.
+#[test]
+fn survivors_are_confirmed_all_at_once() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-at-once");
+    install(root);
+    remove_sample_code(root);
+    // What an attempt without a mutant leaves in `top` hides a smaller peak.
+    let mut code = String::from(
+        "export const sizes = [2 * 3, 10 - 4, 8 / 2, 7 + 1, 9 - 1, 5 * 2, 3 * 3, 6 - 1];\n\
+        export const wide = 12 * 2;\n\
+        export const high = 30 / 2;\n\
+        export const title = \"small\";\n\
+        let top = 0;\n\
+        export const peak = (n: number): number => {\n  \
+        top = Math.max(top, n * 2 - 1);\n  \
+        return top;\n};\n",
+    );
+    let mut text = String::from(
+        "import { expect, it } from \"vitest\";\n\
+        import * as all from \"../src/weak\";\n\
+        it(\"has a peak\", () => expect(all.peak(4)).toBe(7));\n\
+        it(\"has a size\", () => expect(all.sizes[0]).toBe(6));\n",
+    );
+    for n in 0..12 {
+        code += &format!("export const f{n} = (a: number, b: number): number => a * b + {n};\n");
+        text += &format!("it(\"f{n}\", () => expect(all.f{n}(3, 5)).toBeTypeOf(\"number\"));\n");
+    }
+    std::fs::write(root.join("src/weak.ts"), code).unwrap();
+    std::fs::write(root.join("tests/weak.test.ts"), text).unwrap();
+    // Only this file notices a wrong width, whichever file loads the module.
+    let other = "import { expect, it } from \"vitest\";\n\
+        import { wide } from \"../src/weak\";\n\
+        it(\"is wide\", () => expect(wide).toBe(24));\n";
+    std::fs::write(root.join("tests/wide.test.ts"), other).unwrap();
+    let args = ["src/weak.ts", "--min-complexity", "1", "--no-cache"];
+    let runs = |report: &serde_json::Value| report["timings"]["testRuns"].as_u64().unwrap();
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    let compare = |many: &serde_json::Value| {
+        assert_eq!(verdicts(many), verdicts(&one));
+        assert!(runs(many) * 2 < runs(&one), "{many}");
+    };
+    compare(&run(root, &args).1);
+    assert!(one["tally"]["survived"].as_u64().unwrap() > 20, "{one}");
+    assert!(one["tally"]["killed"].as_u64().unwrap() > 2, "{one}");
+
+    // The same where test files share a process.
+    let config = root.join("vitest.config.mjs");
+    std::fs::write(&config, "export default { test: { isolate: false } };\n").unwrap();
+    compare(&run(root, &args).1);
+}
+
 #[test]
 fn mutation_runs_on_a_vitest_package() {
     if !has_tools() {

@@ -17,15 +17,19 @@ use super::attempts::Attempts;
 use super::exec::{self, fresh_folder, write_plan, Located};
 use super::projects::TestProject;
 use super::sandbox::FileMutants;
+use super::together::{Load, Loads};
 use super::worker::{Pool, Quiet, Reply, Report, Target, Worker};
 use super::{
-    check_baseline, failing_tests, progress, Budget, BuildError, Engine, Heard, Pack, PackRun,
-    Reach, Round, SoloRun, TestResults, TestRun,
+    check_baseline, failing_tests, loading, progress, Batch, Budget, BuildError, Engine, Heard,
+    Pack, PackRun, Reach, Round, SoloRun, TestResults, TestRun,
 };
 use crate::discover::absolute;
 
 const WORKER_CS: &str = include_str!("../../assets/worker/DgfWorker.cs");
 const WORKER_PROJECT: &str = include_str!("../../assets/worker/DgfWorker.csproj");
+/// Tests that take less than this in all are quicker than the processes it takes
+/// to try mutants together.
+const SLOW_TESTS: Duration = Duration::from_secs(3);
 const MTP_CS: &str = include_str!("../../assets/mtp/DgfMtp.cs");
 const MTP_PROJECT: &str = include_str!("../../assets/mtp/DgfMtp.csproj");
 /// Longest a build or the baseline test run may take.
@@ -243,19 +247,18 @@ impl Dotnet {
         index: usize,
     ) -> Result<(TestRun, Results), String> {
         let pool = &self.workers;
-        let worker = match ask {
-            Ask::Fresh(mutant, _) => {
-                match pool.start(target, &[("DGF_MUTANT", mutant.to_string())]) {
-                    Ok(worker) => worker,
-                    Err(why) => {
-                        debug!("worker", "mutant {mutant} stopped a new worker: {why}");
-                        return Ok((TestRun::Crashed, Results::default()));
-                    }
+        let on = ask.on_at_start();
+        let worker = match &on {
+            Some(on) => match pool.start(target, &[("DGF_MUTANT", on.clone())]) {
+                Ok(worker) => worker,
+                Err(why) => {
+                    debug!("worker", "mutant {on} stopped a new worker: {why}");
+                    return Ok((TestRun::Crashed, Results::default()));
                 }
-            }
+            },
             // A worker that would not start is tried once more: a machine
             // short of memory or a build server shutting down can pass.
-            _ => pool
+            None => pool
                 .take(target)
                 .or_else(|_| pool.take(target))
                 .map_err(|why| format!("{}: {why}", project.assembly))?,
@@ -279,7 +282,7 @@ impl Dotnet {
             }
             _ => true,
         });
-        let fresh = matches!(ask, Ask::Fresh(..));
+        let fresh = on.is_some();
         Ok(self.finish(project, target, worker, reply, fresh, ask, folder, index))
     }
 
@@ -527,7 +530,11 @@ impl Dotnet {
                 }
                 (
                     status,
-                    self.results(project, report, matches!(ask, Ask::Plan(..))),
+                    self.results(
+                        project,
+                        report,
+                        matches!(ask, Ask::Plan(..) | Ask::Many(..)),
+                    ),
                 )
             }
             Reply::TimedOut { why, report } => {
@@ -1186,6 +1193,85 @@ impl Engine for Dotnet {
         Ok((status, results.into_test_results()))
     }
 
+    /// A batch has the mutants that the same test projects can notice. Runs of
+    /// one mutant go side by side and stop at the first failure, so it takes many
+    /// of them, and tests that take longer than starting a process.
+    fn batches(&self, mutants: &[usize], reach: &Reach, jobs: usize) -> Vec<Batch> {
+        let mut by_owner: BTreeMap<Option<&String>, Vec<usize>> = BTreeMap::new();
+        for id in mutants {
+            by_owner.entry(self.owners.get(id)).or_default().push(*id);
+        }
+        let mut by_tests: BTreeMap<Vec<&str>, Vec<usize>> = BTreeMap::new();
+        for own in by_owner.into_values() {
+            let runs = self.seeing(own[0], self.runs_for(None, reach));
+            let told = |project: &Project| self.target(project).is_ok_and(|target| !target.mtp);
+            if runs.iter().all(|(project, _)| told(project)) {
+                let homes = runs.iter().map(|(project, _)| project.assembly.as_str());
+                by_tests.entry(homes.collect()).or_default().extend(own);
+            }
+        }
+        let batches = by_tests.into_iter();
+        let batches =
+            batches.filter(|(_, mutants)| mutants.len() >= loading::FEWEST.max(jobs * 12));
+        let batches = batches.map(|(homes, mutants)| Batch {
+            mutants,
+            tests: Some(tests_at(&homes, reach)),
+        });
+        batches.filter(|batch| is_slow(batch, reach)).collect()
+    }
+
+    fn crowd(
+        &self,
+        mutants: &[usize],
+        tests: Option<&BTreeSet<String>>,
+        reach: &Reach,
+        limit: Duration,
+        tag: &str,
+        _stops: bool,
+    ) -> Result<Option<SoloRun>, String> {
+        let folder = fresh_folder(&self.sandbox, tag)?;
+        let every = || reach.home.keys().filter(|t| !reach.failing.contains(*t));
+        let all: BTreeSet<String> = tests.map_or_else(|| every().cloned().collect(), Clone::clone);
+        let mut ordered: HashMap<String, Vec<String>> = HashMap::new();
+        for test in by_time(reach, all.iter().cloned().collect()) {
+            let home = reach.home.get(&test).cloned().unwrap_or_default();
+            ordered.entry(home).or_default().push(test);
+        }
+        let runs = self.runs_for(Some(&all), reach);
+        let (status, results) =
+            self.run(&runs, Ask::Many(mutants, &ordered), limit, &folder, false)?;
+        Ok(Some((status, results.into_test_results())))
+    }
+
+    /// Each load is a new process with the tests of a class.
+    fn load_alone(
+        &self,
+        loads: &[Load],
+        reach: &Reach,
+        jobs: usize,
+        limit: Duration,
+        tag: &str,
+    ) -> Result<Loads, String> {
+        let one = |(n, (class, mutants)): (usize, &Load)| {
+            let own = reach.home.keys().filter(|t| class_of_test(t) == *class);
+            let tests: BTreeSet<String> = own.cloned().collect();
+            let tag = format!("{tag}-{n}");
+            let ran = self.crowd(mutants, Some(&tests), reach, limit, &tag, true)?;
+            Ok::<_, String>(ran.map_or_else(Loads::default, |(status, results)| {
+                Loads::of(mutants, class, status == TestRun::Passed, &results)
+            }))
+        };
+        let mut said = Loads::default();
+        let loads: Vec<(usize, &Load)> = loads.iter().enumerate().collect();
+        for some in loads.chunks(jobs.max(1)) {
+            let ran: Vec<_> = some.par_iter().map(|load| one(*load)).collect();
+            for loads in ran {
+                said.extend(loads?);
+            }
+        }
+        Ok(said)
+    }
+
     fn checker(&self, files: &[FileMutants]) -> Option<super::check::Checker> {
         let started = Instant::now();
         let folder = exec::runs_folder(&self.sandbox).join("originals");
@@ -1453,6 +1539,37 @@ enum Ask<'a> {
     /// tests to run, by test project, in order; a worker stops at the first
     /// failure.
     Fresh(usize, &'a HashMap<String, Vec<String>>),
+    /// Several mutants on from the start, in a new process, and the tests to
+    /// run, by test project: all of them, whatever fails.
+    Many(&'a [usize], &'a HashMap<String, Vec<String>>),
+}
+
+/// The tests of the projects `homes`, but for those that fail without mutants.
+fn tests_at(homes: &[&str], reach: &Reach) -> BTreeSet<String> {
+    let own = reach.home.iter();
+    let own =
+        own.filter(|(test, home)| homes.contains(&home.as_str()) && !reach.failing.contains(*test));
+    own.map(|(test, _)| test.clone()).collect()
+}
+
+fn is_slow(batch: &Batch, reach: &Reach) -> bool {
+    let tests = batch.tests.iter().flatten();
+    let time: Duration = tests.filter_map(|test| reach.times.get(test)).sum();
+    time >= SLOW_TESTS
+}
+
+impl Ask<'_> {
+    /// The mutants a new process has on from its start, as it reads them.
+    fn on_at_start(&self) -> Option<String> {
+        match self {
+            Ask::Fresh(mutant, _) => Some(mutant.to_string()),
+            Ask::Many(mutants, _) => {
+                let ids: Vec<String> = mutants.iter().map(usize::to_string).collect();
+                Some(ids.join(","))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Runs one test project after the other. A plan's results are told as they
@@ -1781,6 +1898,12 @@ fn request_for(
         let nocheck = if check { "" } else { "\tnocheck" };
         return Ok(format!("plan\t{}{nocheck}", plan.display()));
     }
+    if let Ask::Many(_, by_project) = ask {
+        let names = folder.join(format!("names-{index}.txt"));
+        let tests = by_project.get(assembly).map_or(&[][..], Vec::as_slice);
+        write_file(&names, &tests.join("\n"))?;
+        return Ok(format!("names\t{}", names.display()));
+    }
     if let Ask::Fresh(_, by_project) = ask {
         let names = folder.join(format!("kill-{index}.txt"));
         let ordered = by_project.get(assembly).map_or(&[][..], Vec::as_slice);
@@ -1902,7 +2025,7 @@ fn by_time(reach: &Reach, mut tests: Vec<String>) -> Vec<String> {
 }
 
 /// The class of a test's full name, without the method and a theory row's arguments.
-fn class_of_test(test: &str) -> String {
+pub fn class_of_test(test: &str) -> String {
     let name = test.split('(').next().unwrap_or(test);
     name.rsplit_once('.').map_or(name, |(c, _)| c).to_string()
 }
