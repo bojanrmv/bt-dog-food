@@ -1460,7 +1460,7 @@ impl Engine for NodeTests {
         loads: &[Load],
         reach: &Reach,
         _jobs: usize,
-        apart: bool,
+        kind: together::Kind,
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {
@@ -1494,8 +1494,11 @@ impl Engine for NodeTests {
             ("DGF_FAILING", path("failing.json")),
             ("DGF_WHOLE", self.whole_list()),
         ];
-        if !apart {
+        if let together::Kind::Shared(tests) = kind {
+            std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
+                .map_err(|err| err.to_string())?;
             env.push((LOADS_SHARE, "1".to_string()));
+            env.push(("DGF_ONLY", path("only.json")));
         }
         let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();
         self.run(&copies, &env, limit, &folder)?;

@@ -1249,7 +1249,7 @@ impl Engine for Dotnet {
         loads: &[Load],
         reach: &Reach,
         jobs: usize,
-        _apart: bool,
+        _kind: super::together::Kind,
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {

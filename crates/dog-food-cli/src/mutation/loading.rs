@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use super::crowd::{self, Passed};
 use super::together::{self, Alone, Load, Loads};
@@ -26,6 +27,10 @@ const MOST_FILES_SHARED: usize = 16;
 /// How many mutants a load of a test file has when it looks for the one its
 /// tests notice.
 const BLOCK: usize = 8;
+/// How long the tests of a file may take, without mutants, in loads that look for
+/// the mutant a test noticed. The slowest ones are left out, but for those that
+/// noticed something.
+const MOST_TEST_TIME: Duration = Duration::from_secs(2);
 
 struct Search<'a> {
     runner: &'a Runner<'a>,
@@ -228,12 +233,12 @@ impl Search<'_> {
         };
         let mut loads: Vec<Load> = files.into_iter().map(whole).collect();
         // All at once, to see which take effect there, then a few, then each.
-        let (many, few): (Vec<Load>, _) = self
-            .failed(&loads)
-            .into_iter()
-            .partition(|(_, ids)| ids.len() > BLOCK);
+        let (noticing, by) = self.failed(&loads, &self.tests_in(&loads));
+        let tests = quick_tests(&noticing, &by, self.reach());
+        let (many, few): (Vec<Load>, _) =
+            noticing.into_iter().partition(|(_, ids)| ids.len() > BLOCK);
         let blocks: Vec<Load> = many.iter().flat_map(|load| split(load, BLOCK)).collect();
-        loads = self.failed(&blocks);
+        loads = self.failed(&blocks, &tests).0;
         loads.extend::<Vec<Load>>(few);
         loads = loads.iter().flat_map(|load| split(load, 1)).collect();
         // Where a load takes a process, in one of the files each: the next round
@@ -242,7 +247,13 @@ impl Search<'_> {
             let mut asked = HashSet::new();
             loads.retain(|(_, ids)| asked.insert(ids[0]));
         }
-        self.alone(&loads)
+        self.alone(&loads, &tests)
+    }
+
+    fn tests_in(&self, loads: &[Load]) -> BTreeSet<String> {
+        let files: BTreeSet<&String> = loads.iter().map(|(file, _)| file).collect();
+        let files: Vec<String> = files.into_iter().cloned().collect();
+        self.reach().tests_of(&files)
     }
 
     /// The mutants of `ids` noticed by the test files that noticed others of the
@@ -274,12 +285,13 @@ impl Search<'_> {
             .into_iter()
             .map(|(file, id)| (file, vec![id]))
             .collect();
-        self.alone(&loads)
+        let noticing = self.failed.values().flatten().cloned().collect();
+        self.alone(&loads, &quick_tests(&loads, &noticing, self.reach()))
     }
 
     /// The mutants of `loads`, which have one each, that tests noticed.
-    fn alone(&mut self, loads: &[Load]) -> HashSet<usize> {
-        let said = self.load(loads);
+    fn alone(&mut self, loads: &[Load], tests: &BTreeSet<String>) -> HashSet<usize> {
+        let said = self.load(loads, tests);
         let alone: HashSet<usize> = loads
             .iter()
             .filter(|(file, ids)| said.noticed(ids[0], file, self.reach()))
@@ -304,7 +316,8 @@ impl Search<'_> {
         let parts: BTreeSet<String> = self.failed.values().flatten().filter_map(part).collect();
         let clean = |part| (part, vec![together::NO_MUTANT]);
         let clean: Vec<Load> = parts.into_iter().map(clean).collect();
-        let sound = self.passing(&self.load(&clean), &clean);
+        let tests = self.failed.values().flatten().cloned().collect();
+        let sound = self.passing(&self.load(&clean, &tests), &clean);
         let killed = self.failed.iter().filter(|(_, tests)| {
             let mut parts = tests.iter().filter_map(part);
             parts.all(|part| sound.contains(&part))
@@ -317,15 +330,19 @@ impl Search<'_> {
     /// mutant's test to fail again.
     fn killed_again(&self) -> Passed {
         let part = |test: &String| self.reach().part_of(test);
-        let file = |(id, tests): (&usize, &BTreeSet<String>)| {
-            tests.iter().find_map(part).map(|file| (file, *id))
+        // The quickest test that failed is enough for each.
+        let quickest = |(id, tests): (&usize, &BTreeSet<String>)| {
+            Some((*id, quickest(tests, self.reach())?.clone()))
         };
-        let files: BTreeSet<(String, usize)> = self.failed.iter().filter_map(file).collect();
+        let by: BTreeMap<usize, String> = self.failed.iter().filter_map(quickest).collect();
+        let tests: BTreeSet<String> = by.values().cloned().collect();
+        let file = |(id, test): (&usize, &String)| Some((part(test)?, *id));
+        let files: BTreeSet<(String, usize)> = by.iter().filter_map(file).collect();
         let both = |(file, id): (String, usize)| {
             [id, together::NO_MUTANT].map(|id| (file.clone(), vec![id]))
         };
         let loads: Vec<Load> = files.into_iter().flat_map(both).collect();
-        let said = self.load(&loads);
+        let said = self.load(&loads, &tests);
         let sound = self.passing(&said, &loads);
         let again = |(id, tests): (&usize, &BTreeSet<String>)| {
             let mut failed = said.failed_with(*id, &self.reach().failing);
@@ -344,20 +361,22 @@ impl Search<'_> {
         files.filter(passes).cloned().collect()
     }
 
-    /// The loads whose tests noticed something, with the mutants that took
-    /// effect in them.
-    fn failed(&self, loads: &[Load]) -> Vec<Load> {
-        let said = self.load(loads);
+    /// The loads whose tests (of `tests`) noticed something, with the mutants that
+    /// took effect in them, and those tests.
+    fn failed(&self, loads: &[Load], tests: &BTreeSet<String>) -> (Vec<Load>, BTreeSet<String>) {
+        let said = self.load(loads, tests);
         let noticed = loads
             .iter()
             .filter(|(file, ids)| said.noticed(ids[0], file, self.reach()));
         let own = |(file, ids): &Load| (file.clone(), said.in_effect(ids, file));
-        noticed.map(own).collect()
+        let by = |(_, ids): &Load| said.failed_with(ids[0], &self.reach().failing);
+        let by = loads.iter().flat_map(by).collect();
+        (noticed.map(own).collect(), by)
     }
 
-    fn load(&self, loads: &[Load]) -> Loads {
+    fn load(&self, loads: &[Load], tests: &BTreeSet<String>) -> Loads {
         let tag = format!("l{}", self.next_run());
-        together::load(self.runner, self.options, loads, &tag)
+        together::load(self.runner, self.options, loads, tests, &tag)
     }
 }
 
@@ -391,6 +410,30 @@ fn in_effect(ids: &[usize], results: &TestResults) -> Passed {
     let passed: BTreeSet<String> = passed.map(|(test, _)| test.clone()).collect();
     let survived = ids.iter().filter(|id| ids.len() == 1 || on.contains(id));
     survived.map(|id| (*id, passed.clone())).collect()
+}
+
+/// The tests of the files of `loads` that are quick together, and `noticing`,
+/// those that failed.
+fn quick_tests(loads: &[Load], noticing: &BTreeSet<String>, reach: &Reach) -> BTreeSet<String> {
+    let files: BTreeSet<&String> = loads.iter().map(|(file, _)| file).collect();
+    let mut quick = noticing.clone();
+    for file in files {
+        let tests = reach.tests_of(std::slice::from_ref(file));
+        let mut tests: Vec<String> = tests.into_iter().collect();
+        tests.sort_by_key(|test| reach.times.get(test));
+        let mut taken = Duration::ZERO;
+        quick.extend(tests.into_iter().take_while(|test| {
+            taken += reach.times.get(test).copied().unwrap_or_default();
+            taken <= MOST_TEST_TIME
+        }));
+    }
+    quick
+}
+
+/// The quickest of `tests` whose file is known.
+fn quickest<'t>(tests: &'t BTreeSet<String>, reach: &Reach) -> Option<&'t String> {
+    let known = tests.iter().filter(|test| reach.part_of(test).is_some());
+    known.min_by_key(|test| reach.times.get(*test))
 }
 
 #[cfg(test)]
@@ -433,6 +476,43 @@ mod tests {
         assert_eq!(survived.keys().collect::<Vec<_>>(), [&1]);
         assert_eq!(survived[&1], BTreeSet::from(["a".to_string()]));
         assert_eq!(in_effect(&[2], &ran).len(), 1, "on alone");
+    }
+
+    /// Tests of one file, but for `other`, that take these milliseconds.
+    fn timed(tests: &[(&str, u64)]) -> Reach {
+        let mut reach = Reach {
+            whole_homes: true,
+            ..Reach::default()
+        };
+        for (test, ms) in tests {
+            let home = if *test == "other" { "b.ts" } else { "a.ts" };
+            reach.home.insert(test.to_string(), home.into());
+            let time = Duration::from_millis(*ms);
+            reach.times.insert(test.to_string(), time);
+        }
+        reach
+    }
+
+    #[test]
+    fn a_search_leaves_out_slow_tests_that_noticed_nothing() {
+        let tests = [("slow", 1500), ("quick", 100), ("fair", 900), ("other", 10)];
+        let reach = timed(&tests);
+        let loads = [("a.ts".to_string(), vec![1]), ("a.ts".to_string(), vec![2])];
+        let set = |tests: &[&str]| tests.iter().map(|t| t.to_string()).collect();
+        let nothing: BTreeSet<String> = BTreeSet::new();
+        let quick: BTreeSet<String> = set(&["fair", "quick"]);
+        assert_eq!(quick_tests(&loads, &nothing, &reach), quick);
+        let all: BTreeSet<String> = set(&["fair", "quick", "slow"]);
+        assert_eq!(quick_tests(&loads, &set(&["slow"]), &reach), all);
+    }
+
+    #[test]
+    fn a_kill_is_checked_with_the_quickest_test_that_failed() {
+        let reach = timed(&[("a slow one", 1500), ("quick", 100)]);
+        let failed = ["a slow one", "lost", "quick"].map(String::from).into();
+        assert_eq!(quickest(&failed, &reach), Some(&"quick".to_string()));
+        let lost = BTreeSet::from(["lost".to_string()]);
+        assert_eq!(quickest(&lost, &reach), None, "its file is not known");
     }
 
     #[test]

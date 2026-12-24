@@ -28,7 +28,8 @@
 // have that name too: DGF_SHARED is a JSON file with those names and the folder
 // the files are in.
 //
-// DGF_ONLY: a JSON file with the only tests to run, for a run that tries nothing.
+// DGF_ONLY: a JSON file with the only tests to run, for a run that tries nothing
+// and for loads (below).
 //
 // DGF_FAILING: a JSON file with the tests that fail without a mutant. Any other
 // failure says what the run is for, so the rest of that test file is skipped: a
@@ -338,10 +339,8 @@ class Alone extends Stopping {
 
   onCollected(files) {
     const needed = this.load && JSON.parse(readFileSync(control.DGF_ALONE_TESTS, 'utf8'))[this.load.ids[0]];
-    if (needed) {
-      const tests = new Set(needed);
-      for (const file of files) runOnly(file, (name) => tests.has(name));
-    }
+    const tests = needed ? new Set(needed) : only;
+    if (tests) for (const file of files) runOnly(file, (name) => tests.has(name));
     return super.onCollected?.(files);
   }
 

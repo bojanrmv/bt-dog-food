@@ -957,14 +957,13 @@ pub trait Engine: Sync {
 
     /// Loads test files in one run, each load in a process of its own with its
     /// mutants on from the start; what came of them, however the run ended. A
-    /// mutant that tests reach needs only those of its files. Without `apart`,
-    /// loads may share processes ([`Engine::loads_share`]).
+    /// mutant that tests reach needs only those of its files. `kind`: how.
     fn load_alone(
         &self,
         _loads: &[together::Load],
         _reach: &Reach,
         _jobs: usize,
-        _apart: bool,
+        _kind: together::Kind,
         _limit: Duration,
         _tag: &str,
     ) -> Result<together::Loads, String> {
