@@ -1498,7 +1498,12 @@ impl Engine for NodeTests {
             ("DGF_WHOLE", self.whole_list()),
             blocked(reach.times.keys(), reach),
         ];
-        if let together::Kind::Shared(tests) = kind {
+        if let together::Kind::Reach(_) = kind {
+            let reached = folder.join("reach");
+            std::fs::create_dir_all(&reached).map_err(|err| err.to_string())?;
+            env.push(("DGF_REACH", path("reach")));
+        }
+        if let Some(tests) = kind.tests() {
             std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
                 .map_err(|err| err.to_string())?;
             env.push((LOADS_SHARE, "1".to_string()));

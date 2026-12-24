@@ -394,12 +394,22 @@ class Alone extends Stopping {
 
   async onAfterRunFiles(files) {
     await super.onAfterRunFiles?.(files);
-    if (this.load?.ids.length > 1) {
-      const on = new Set([...(globalThis.__dgfState?.on ?? [])].map((key) => Number(key.split('\t')[1])));
-      this.sayOf(this.load.ids.filter((id) => on.has(id)), 'on', this.load.file);
-    }
-    if (this.load && files.every((file) => file.result?.state === 'pass')) this.say('end', this.load.file);
+    if (!this.load) return;
+    this.sayOf(this.tookEffect(globalThis.__dgfState ?? {}), 'on', this.load.file);
+    if (files.every((file) => file.result?.state === 'pass')) this.say('end', this.load.file);
   }
+
+  // The mutants of this load that took effect. With none on: those it could notice.
+  tookEffect({ on = [], seen = new Map() }) {
+    if (control.DGF_REACH) return idsOf(seen.keys());
+    // A mutant that is on alone is not noted.
+    const took = new Set(idsOf(on));
+    return this.load.ids.length > 1 ? this.load.ids.filter((id) => took.has(id)) : [];
+  }
+}
+
+function idsOf(keys) {
+  return [...new Set([...keys].map((key) => Number(key.split('\t')[1])))];
 }
 
 export default control.DGF_ALONE ? Alone : Repeating;

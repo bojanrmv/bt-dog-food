@@ -40,6 +40,17 @@ pub enum Kind<'a> {
     /// They may share processes ([`Engine::loads_share`]), and take only these
     /// tests of their files, where the runner can choose.
     Shared(&'a BTreeSet<String>),
+    /// The same with no mutant on, to note the ones the files reach.
+    Reach(&'a BTreeSet<String>),
+}
+
+impl<'a> Kind<'a> {
+    pub fn tests(self) -> Option<&'a BTreeSet<String>> {
+        match self {
+            Kind::Apart => None,
+            Kind::Shared(tests) | Kind::Reach(tests) => Some(tests),
+        }
+    }
 }
 
 /// A load of a test file (C#: a new process for a test class), and the mutants
@@ -124,6 +135,12 @@ impl Loads {
             return ids.to_vec();
         }
         own
+    }
+
+    /// The mutants noted for `file` in a load with none of them on.
+    pub fn reached(&self, file: &str) -> BTreeSet<usize> {
+        let own = self.on.iter().filter(|(_, on)| on == file);
+        own.map(|(id, _)| *id).collect()
     }
 
     pub fn extend(&mut self, other: Loads) {
@@ -402,19 +419,13 @@ fn run(runner: &Runner, group: &[Alone], others: &[(String, usize)], tag: &str) 
     run_loads(runner, &loads, Kind::Apart, limit, tag)
 }
 
-/// What came of `loads` with the tests of `only`, in runs that each take about as
+/// What came of `loads` with the tests of `kind`, in runs that each take about as
 /// long as one of [`groups`].
-pub fn load(
-    runner: &Runner,
-    options: &Options,
-    loads: &[Load],
-    only: &BTreeSet<String>,
-    tag: &str,
-) -> Loads {
+pub fn load(runner: &Runner, options: &Options, loads: &[Load], kind: Kind, tag: &str) -> Loads {
     let whole = runner.engine.whole_files();
     let time = |(file, _): &Load| {
         let mut tests = runner.reach.tests_of(std::slice::from_ref(file));
-        tests.retain(|test| only.contains(test));
+        tests.retain(|test| kind.tests().is_none_or(|only| only.contains(test)));
         let limit = runner
             .timeouts
             .limit_in(runner.reach, Some(&tests), whole.as_ref());
@@ -437,13 +448,7 @@ pub fn load(
         }
         let limit = taken + runner.timeouts.extra;
         let tag = format!("{tag}-{to}");
-        said.extend(run_loads(
-            runner,
-            &loads[from..to],
-            Kind::Shared(only),
-            limit,
-            &tag,
-        ));
+        said.extend(run_loads(runner, &loads[from..to], kind, limit, &tag));
         from = to;
     }
     said
