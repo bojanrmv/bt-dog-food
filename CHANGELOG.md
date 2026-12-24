@@ -24,6 +24,7 @@ Changed:
 
 Fixed:
 
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a mutant no longer counts as killed because another mutant left something behind that makes a later test fail, or because a test fails now and then while the machine is busy. The first failure of a test was never checked; now the test has to pass again without the mutant.
 - `dgf mutate --run`: a mutant counts as *timeout* only when it ran out of time twice. One run was enough when a processor was free meanwhile, although a test process that had just started, or a slow file, lock or database, could be the reason; such a mutant counted as detected and could hide a missing test. A new C# test process also runs one quick test without a mutant first, so that its start no longer counts against the mutants. Some *timeout* results become *survived* or *killed*.
 
 ## 0.1.11

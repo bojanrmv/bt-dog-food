@@ -6,10 +6,12 @@
 // came of them, a line each as it happens: "try", "pass" or "fail", then the
 // test and the mutant; "leak" and the test when it stops repeating.
 //
-// A failure is the mutant's on the test's first attempt. Later it can come from
-// what an earlier attempt left behind, so it counts only when the test passes
-// again with no mutant on. When it does not, the test leaks: it stops there, and
-// dgf gives its other mutants a run each.
+// A failure is the mutant's when no other mutant was on in the process before.
+// Later it can come from what an earlier attempt left behind, one of another test
+// too, so it counts only when the test passes again with no mutant on. When it does
+// not, the test leaks: it stops there, and dgf gives its other mutants a run each.
+// Then "unsure", the test and the mutant say that its first attempt failed: only a
+// new process can judge that one.
 //
 // Only the tests with something to try run; the others of a file are skipped. A
 // test can need one of those: when its first attempt fails, and it fails with no
@@ -54,6 +56,8 @@ const control = JSON.parse(readFileSync(process.env.DGF_CONTROL, 'utf8'));
 const on = (globalThis.__dgfPlan ??= new Map());
 const limits = (globalThis.__dgfLimits ??= new Map());
 const killed = new Set();
+// The first test that had a mutant on in this process.
+let firstTried;
 
 const queues = new Map();
 for (const line of (control.DGF_ATTEMPTS ? readFileSync(control.DGF_ATTEMPTS, 'utf8') : '').split('\n')) {
@@ -153,6 +157,7 @@ class Attempts {
   turn({ id, limit }) {
     if (id === undefined) on.delete(this.name);
     else on.set(this.name, id);
+    if (id !== undefined) firstTried ??= this.test;
     limits.set(this.name, limit);
   }
 
@@ -194,10 +199,14 @@ class Attempts {
   }
 
   failed(id, first) {
-    // Its first failure is the mutant's, unless a test it needs was left out.
-    if (first && this.test.file.dgfPart) return this.check(id, true);
-    if (first) this.fail(id);
-    this.check(first ? undefined : id);
+    // Its first failure is the mutant's, unless a test it needs was left out or
+    // one before it left something behind.
+    if (first && this.test.file.dgfPart) return this.check(id, 'part');
+    if (first && firstTried === this.test) {
+      this.fail(id);
+      return this.check();
+    }
+    this.check(id, first && 'late');
   }
 
   // Goes on with no mutant on: was it the mutant that failed, and can the test repeat?
@@ -207,11 +216,9 @@ class Attempts {
   }
 
   checked(passed, suspect, first) {
-    if (!passed && first) {
-      this.note('whole');
-      this.queue = [];
-    } else if (!passed) {
-      this.note('leak');
+    if (!passed) {
+      this.note(first === 'part' ? 'whole' : 'leak');
+      if (first === 'late') this.note('unsure', suspect);
       this.queue = [];
     } else if (suspect !== undefined) this.fail(suspect);
     this.take();
