@@ -90,6 +90,8 @@ pub struct NodeTests {
 
 /// What a run says it needs dgf's own Vitest runner for.
 const OWN_RUNNER: [&str; 4] = ["DGF_ATTEMPTS", "DGF_ALONE", "DGF_ONLY", "DGF_FAILING"];
+/// The least processor time after which a blocked test process counts as stuck.
+const BLOCKED: Duration = Duration::from_secs(5);
 /// Set for loads that may share a process where test files do.
 const LOADS_SHARE: &str = "DGF_LOADS_SHARE";
 
@@ -1430,6 +1432,7 @@ impl Engine for NodeTests {
         let mut env = vec![
             ("DGF_MUTANT", on.join(",")),
             ("DGF_ACTIVATED", path("activated.txt")),
+            blocked(reach.times.keys(), reach),
         ];
         if let Some(tests) = tests {
             std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
@@ -1493,6 +1496,7 @@ impl Engine for NodeTests {
             ("DGF_ALONE_TESTS", path("tests.json")),
             ("DGF_FAILING", path("failing.json")),
             ("DGF_WHOLE", self.whole_list()),
+            blocked(reach.times.keys(), reach),
         ];
         if let together::Kind::Shared(tests) = kind {
             std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
@@ -1587,6 +1591,7 @@ impl Engine for NodeTests {
         if repeats {
             env.push(("DGF_ATTEMPTS", path(&plan)));
             env.push(("DGF_ATTEMPTED", path(&attempted)));
+            env.push(blocked(tests.iter(), reach));
             env.push(("DGF_WHOLE", self.whole_list()));
             env.push((
                 "DGF_GUARDED",
@@ -1603,7 +1608,15 @@ impl Engine for NodeTests {
         let took_effect = std::fs::read_to_string(&activated).unwrap_or_default();
         if repeats {
             let attempted = std::fs::read_to_string(&attempted).unwrap_or_default();
-            let timed_out = status == TestRun::TimedOut;
+            // One of its processes was, or the whole run.
+            let stuck = attempted.lines().any(|line| line.starts_with("stuck\t"));
+            if stuck {
+                debug!(
+                    "warm",
+                    "{tag}: a test process blocked by an endless loop ended"
+                );
+            }
+            let timed_out = stuck || status == TestRun::TimedOut;
             return Ok(self.attempts_of(&attempted, &took_effect, timed_out, reach));
         }
         Ok((status != TestRun::TimedOut)
@@ -1682,6 +1695,16 @@ impl Engine for NodeTests {
     fn crash_reason(&self, tag: &str) -> Option<String> {
         exec::crash_reason(&exec::runs_folder(&self.sandbox).join(tag))
     }
+}
+
+/// How much processor time a test process may use while it is blocked: twice what
+/// the slowest of `tests` and the slowest load of a test file take, and `BLOCKED`.
+fn blocked<'t>(tests: impl Iterator<Item = &'t String>, reach: &Reach) -> (&'static str, String) {
+    let test = tests.filter_map(|test| reach.times.get(test)).max();
+    let load = reach.startup.values().max();
+    let slowest: Duration = test.into_iter().chain(load).sum();
+    let most = BLOCKED + slowest * 2;
+    ("DGF_BLOCKED", most.as_millis().to_string())
 }
 
 /// The errors of the builds that failed in the runs whose logs are in
@@ -2623,6 +2646,20 @@ process.exit(1);
         )
         .unwrap();
         assert!(!packages_missing(other.path()));
+    }
+
+    #[test]
+    fn a_blocked_process_gets_more_time_where_tests_or_loads_are_slow() {
+        let mut reach = Reach::default();
+        for (test, ms) in [("a", 1000), ("b", 200), ("c", 9000)] {
+            reach.times.insert(test.into(), Duration::from_millis(ms));
+        }
+        let tests = ["a", "b", "new"].map(String::from);
+        assert_eq!(blocked(tests.iter(), &reach).1, "7000");
+        let load = Duration::from_millis(1500);
+        reach.startup.insert("a.test.ts".into(), load);
+        assert_eq!(blocked(tests.iter(), &reach).1, "10000");
+        assert_eq!(blocked([].iter(), &Reach::default()).1, "5000");
     }
 
     #[test]
