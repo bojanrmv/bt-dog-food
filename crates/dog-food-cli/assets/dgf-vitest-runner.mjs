@@ -6,12 +6,15 @@
 // came of them, a line each as it happens: "try", "pass" or "fail", then the
 // test and the mutant; "leak" and the test when it stops repeating.
 //
-// A failure is the mutant's when no other mutant was on in the process before.
-// Later it can come from what an earlier attempt left behind, one of another test
+// A failure can come from what an earlier attempt left behind, one of another test
 // too, so it counts only when the test passes again with no mutant on. When it does
 // not, the test leaks: it stops there, and dgf gives its other mutants a run each.
-// Then "unsure", the test and the mutant say that its first attempt failed: only a
-// new process can judge that one.
+// A test's first attempt can also fail because it is the first, whatever is on. So
+// there the mutant goes on once more, and its failure counts only when the test
+// fails again. When it does not, "unsure", the test and the mutant say that only a
+// new process can judge that one; also when the test leaks after its first attempt.
+// When no mutant was on in the process before, that is "alone" instead: the mutant's
+// failure, if the test passes in a process of its own.
 //
 // Only the tests with something to try run; the others of a file are skipped. A
 // test can need one of those: when its first attempt fails, and it fails with no
@@ -197,17 +200,26 @@ class Attempts {
   }
 
   end(passed) {
-    const { id, suspect, first: only, guard } = this.current;
+    const { id, limit, suspect, guard, again } = this.current;
     const first = this.first;
     this.running = this.first = false;
     if (guard) return this.used(passed, suspect, guard);
     if (this.guarded) return this.guard(passed, id);
-    if (id === undefined) return this.checked(passed, suspect, only);
+    if (id === undefined) return this.checked(passed, this.current);
+    if (again) return this.settled(passed, id);
     if (passed) {
       this.note('pass', id);
       return this.take();
     }
-    this.failed(id, first);
+    // Goes on with no mutant on: was it the mutant that failed, and can the test repeat?
+    this.current = { suspect: id, first, suspectLimit: limit, clean: 1 };
+  }
+
+  // After the second attempt of a mutant whose first one was the test's first too.
+  settled(passed, id) {
+    if (passed) this.note('unsure', id);
+    else this.fail(id);
+    this.take();
   }
 
   // After a mutant's attempt: its leftovers go before the next one's.
@@ -233,30 +245,40 @@ class Attempts {
     return this.take();
   }
 
-  failed(id, first) {
-    // Its first failure is the mutant's, unless a test it needs was left out or
-    // one before it left something behind.
-    if (first && this.test.file.dgfPart) return this.check(id, 'part');
-    if (first && firstTried === this.test) {
-      this.fail(id);
-      return this.check();
+  checked(passed, { suspect, first, suspectLimit, clean }) {
+    if (passed) return this.holds(suspect, first, suspectLimit);
+    // What the mutant left in a mock's queue goes first.
+    if (this.test.file.dgfQueues && clean < MOST_LEFTOVERS) {
+      this.current.clean++;
+      return undefined;
     }
-    this.check(id, first && 'late');
+    this.leaks(suspect, first);
+    return this.take();
   }
 
-  // Goes on with no mutant on: was it the mutant that failed, and can the test repeat?
-  check(suspect, first) {
-    if (suspect === undefined && this.queue.length === 0) this.take();
-    else this.current = { suspect, first };
+  // The test passes with no mutant on, after `suspect` failed it.
+  holds(suspect, first, limit) {
+    if (first) {
+      this.current = { id: suspect, limit, again: true };
+      return undefined;
+    }
+    this.fail(suspect);
+    return this.take();
   }
 
-  checked(passed, suspect, first) {
-    if (!passed) {
-      this.note(first === 'part' ? 'whole' : 'leak');
-      if (first === 'late') this.note('unsure', suspect);
-      this.queue = [];
-    } else if (suspect !== undefined) this.fail(suspect);
-    this.take();
+  // The test fails with no mutant on too, after `suspect`.
+  leaks(suspect, first) {
+    if (first && this.test.file.dgfPart) this.note('whole');
+    else {
+      if (first) this.note(this.judge(), suspect);
+      if (!first || this.queue.length > 0) this.note('leak');
+    }
+    this.queue = [];
+  }
+
+  // Who can say whether a first failure in a test that cannot repeat is the mutant's.
+  judge() {
+    return firstTried === this.test ? 'alone' : 'unsure';
   }
 
   fail(id) {
@@ -303,7 +325,8 @@ class Repeating extends Stopping {
       for (const file of files) {
         file.dgfPart = runOnly(file, (name) => queues.has(name));
         const mutants = testsIn(file.tasks).flatMap((test) => queues.get(nameOf(test)) ?? []);
-        file.dgfGuarded = mutants.length > 1 && holds(guarded, file);
+        file.dgfQueues = holds(guarded, file);
+        file.dgfGuarded = mutants.length > 1 && file.dgfQueues;
       }
     }
     return super.onCollected?.(files);

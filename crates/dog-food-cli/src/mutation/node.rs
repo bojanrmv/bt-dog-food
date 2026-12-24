@@ -72,6 +72,8 @@ pub struct NodeTests {
     narrowed: OnceLock<Narrowed>,
     /// Vitest: the runner kept alive tries many mutants per test in one run.
     repeats: AtomicBool,
+    /// Whether a test passes when only its file runs, where that was tried.
+    alone: Mutex<HashMap<String, bool>>,
     /// Whether one run can load a test file several times, each in a process
     /// of its own.
     copies: AtomicBool,
@@ -216,6 +218,7 @@ impl NodeTests {
             budget,
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            alone: Mutex::default(),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
@@ -812,6 +815,47 @@ impl NodeTests {
         })
     }
 
+    /// Settles what failed in tests that cannot repeat: such a test has to pass
+    /// twice when only its file runs, with no mutant on. That is tried once.
+    fn settle_alone(
+        &self,
+        attempts: &mut Attempts,
+        reach: &Reach,
+        limit: Duration,
+        folder: &Path,
+    ) -> Result<(), String> {
+        let mut known = self.alone.lock().unwrap_or_else(PoisonError::into_inner);
+        let tests = attempts.alone.iter().map(|(test, _)| test.clone());
+        let open: BTreeSet<String> = tests.filter(|t| !known.contains_key(t)).collect();
+        if !open.is_empty() {
+            let files = files_holding(&open, &reach.home, self.runner);
+            let mut sound = open.clone();
+            for _ in 0..2 {
+                let (_, clean) = self.run(&files, &[], self.budget.limit(limit), folder)?;
+                sound.retain(|test| clean.outcome.get(test) == Some(&true));
+            }
+            debug!(
+                "warm",
+                "{open:?} cannot repeat; by themselves these pass: {sound:?}"
+            );
+            known.extend(open.into_iter().map(|t| (t.clone(), sound.contains(&t))));
+        }
+        attempts.settle_alone(|test| known.get(test) == Some(&true));
+        Ok(())
+    }
+
+    /// Which tests were found to need other test files.
+    fn fails_alone(&self) -> Option<String> {
+        let known = self.alone.lock().unwrap_or_else(PoisonError::into_inner);
+        let fail: BTreeSet<&String> = known.iter().filter(|t| !t.1).map(|t| t.0).collect();
+        (!fail.is_empty()).then(|| {
+            format!(
+                "{} tests fail without any mutant when only their file runs, so they kill no mutant: {fail:?}",
+                fail.len()
+            )
+        })
+    }
+
     /// Has these test files run whole from here on.
     fn run_whole<'f>(&self, files: impl Iterator<Item = &'f String>) {
         let mut whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1061,8 +1105,8 @@ fn newly_failing(report: &Report, reach: &Reach) -> BTreeSet<String> {
 /// Every test of a file runs with it, so a failure there is not its doing by
 /// itself: nobody having noticed, every test runs (`widen`), and a kill among
 /// all of them has to hold in the files that failed, which can fail by their
-/// order in one process. Then a test that fails with no mutant too (it depends
-/// on the clock, say) killed nothing.
+/// order in one process. Then the failures are settled as for any mutant: a test
+/// that fails with no mutant too (it depends on the clock, say) killed nothing.
 ///
 /// `run` runs test files (every one when there are none), with the mutant on
 /// or without any. A run that was cut off decides nothing: the whole then
@@ -1079,15 +1123,43 @@ fn settle_outside(
         _ if widen => with_every_test(reach, runner, &mut run)?,
         _ => first,
     };
+    settle_failures(1, reach, runner, (status, report), run)
+}
+
+/// What a mutant that tests reach comes to, after its `first` run. A test can fail
+/// now and then by itself, more so as the first of its process. So a failure is the
+/// mutant's when, `rounds` times, the test passes without it in a new process and
+/// then fails with it in another one. A run with the mutant that was cut off says
+/// nothing against that; one without it leaves the whole undecided.
+fn settle_failures(
+    rounds: usize,
+    reach: &Reach,
+    runner: Runner,
+    first: (TestRun, Report),
+    mut run: impl FnMut(&[String], bool) -> Result<(TestRun, Report), String>,
+) -> Result<(TestRun, Report), String> {
+    let (status, report) = first;
     let failed = newly_failing(&report, reach);
-    if status == TestRun::TimedOut || failed.is_empty() {
+    if status == TestRun::TimedOut {
         return Ok((status, report));
     }
-    let files = files_holding(&failed, &report.home, runner);
-    Ok(match fail_anyway(&failed, &files, &mut run)? {
-        Some(anyway) => without_what_fails_anyway(status, report, &anyway),
-        None => (TestRun::TimedOut, report),
-    })
+    let mut noticed = failed.clone();
+    for _ in 0..rounds {
+        if noticed.is_empty() {
+            break;
+        }
+        let files = files_holding(&noticed, &report.home, runner);
+        let Some(anyway) = fail_anyway(&noticed, &files, &mut run)? else {
+            return Ok((TestRun::TimedOut, report));
+        };
+        noticed = &noticed - &anyway;
+        if !noticed.is_empty() {
+            let (_, again) = run(&files, true)?;
+            noticed.retain(|test| again.outcome.get(test) != Some(&true));
+        }
+    }
+    let by_itself = &failed - &noticed;
+    Ok(without_what_fails_anyway(status, report, &by_itself))
 }
 
 /// Every test with the mutant on, then the files that failed on their own.
@@ -1642,7 +1714,11 @@ impl Engine for NodeTests {
                 );
             }
             let timed_out = stuck || status == TestRun::TimedOut;
-            return Ok(self.attempts_of(&attempted, &took_effect, timed_out, reach));
+            let mut ran = self.attempts_of(&attempted, &took_effect, timed_out, reach);
+            if let Some(attempts) = ran.as_mut().and_then(|ran| ran.attempts.as_mut()) {
+                self.settle_alone(attempts, reach, limit, &folder)?;
+            }
+            return Ok(ran);
         }
         Ok((status != TestRun::TimedOut)
             .then(|| pack_results(report.outcome, &pack.plan, &took_effect)))
@@ -1652,27 +1728,26 @@ impl Engine for NodeTests {
         &self,
         mutant: usize,
         reach: &Reach,
-        _fresh: bool,
+        fresh: bool,
         limit: Duration,
         tag: &str,
     ) -> Result<SoloRun, String> {
         let files = self.solo_files(mutant, reach);
         let folder = fresh_folder(&self.sandbox, tag)?;
         let env = [("DGF_MUTANT", mutant.to_string())];
-        let (mut status, mut report) = self.run(&files, &env, limit, &folder)?;
-        if reach.outside.contains(&mutant) {
-            let widen = needs_every_test(mutant, &files, &report, reach);
-            (status, report) = settle_outside(
-                widen,
-                reach,
-                self.runner,
-                (status, report),
-                |files, mutated| {
-                    let env = if mutated { &env[..] } else { &[] };
-                    self.run(files, env, self.budget.limit(limit), &folder)
-                },
-            )?;
-        }
+        let first = self.run(&files, &env, limit, &folder)?;
+        let more = |files: &[String], mutated: bool| {
+            let env = if mutated { &env[..] } else { &[] };
+            self.run(files, env, self.budget.limit(limit), &folder)
+        };
+        let (mut status, report) = if reach.outside.contains(&mutant) {
+            let widen = needs_every_test(mutant, &files, &first.1, reach);
+            settle_outside(widen, reach, self.runner, first, more)?
+        } else {
+            // One that needs a new process has a test that is not steady.
+            let rounds = if fresh { 2 } else { 1 };
+            settle_failures(rounds, reach, self.runner, first, more)?
+        };
         if status != TestRun::TimedOut && lost_tests(mutant, reach, status, &report) {
             status = TestRun::Crashed;
         }
@@ -1714,6 +1789,7 @@ impl Engine for NodeTests {
                 )
             })
             .into_iter()
+            .chain(self.fails_alone())
             .collect()
     }
 
@@ -2186,7 +2262,8 @@ mod tests {
     }
 
     /// Settles a first run that ended as `first`; the runs without the mutant
-    /// end as `clean`, in order. Gives the result and how many of those ran.
+    /// end as `clean`, in order, and one with it as the first. Gives the result and
+    /// how many ran without it.
     fn settled(
         first: (TestRun, &[(&str, bool)]),
         clean: &[(TestRun, &[(&str, bool)])],
@@ -2198,8 +2275,10 @@ mod tests {
             Runner::Vitest,
             (first.0, report_of(first.1)),
             |files, mutated| {
-                assert!(!mutated);
                 assert_eq!(files, ["a.test.ts"]);
+                if mutated {
+                    return Ok((first.0, report_of(first.1)));
+                }
                 let (status, rows) = clean[runs];
                 runs += 1;
                 Ok((status, report_of(rows)))
@@ -2207,6 +2286,65 @@ mod tests {
         )
         .unwrap();
         (status, report, runs)
+    }
+
+    /// Settles a first run in which `test` failed. `later` says for each run after
+    /// it whether the mutant is on in it and whether `test` passes.
+    fn settled_inside(rounds: usize, later: &[(bool, bool)]) -> TestRun {
+        let mut later = later.iter();
+        let first = (TestRun::Failed, report_of(&[("test", false)]));
+        let next = |files: &[String], mutated: bool| {
+            let (on, passes) = *later.next().expect("one run too many");
+            assert_eq!((files, mutated), (&["a.test.ts".to_string()][..], on));
+            let status = match passes {
+                true => TestRun::Passed,
+                false => TestRun::Failed,
+            };
+            Ok((status, report_of(&[("test", passes)])))
+        };
+        let reach = Reach::default();
+        let (status, report) =
+            settle_failures(rounds, &reach, Runner::Vitest, first, next).unwrap();
+        assert!(later.next().is_none(), "a run is missing");
+        assert_eq!(report.outcome["test"], status == TestRun::Passed);
+        status
+    }
+
+    #[test]
+    fn a_kill_holds_when_the_test_fails_with_the_mutant_and_only_then() {
+        let (without, with) = ((false, true), (true, false));
+        assert_eq!(settled_inside(1, &[without, with]), TestRun::Failed);
+        let twice = [without, with, without, with];
+        assert_eq!(settled_inside(2, &twice), TestRun::Failed);
+        let fails_without = (false, false);
+        let anyway = [fails_without, fails_without];
+        assert_eq!(settled_inside(2, &anyway), TestRun::Passed);
+        let passes_with = (true, true);
+        assert_eq!(settled_inside(2, &[without, passes_with]), TestRun::Passed);
+        let later = [without, with, without, passes_with];
+        assert_eq!(settled_inside(2, &later), TestRun::Passed);
+    }
+
+    #[test]
+    fn a_kill_holds_when_the_second_run_with_the_mutant_reports_nothing() {
+        let settle = |clean: TestRun, mutated: TestRun| {
+            let first = (TestRun::Failed, report_of(&[("test", false)]));
+            let reach = Reach::default();
+            let (status, _) = settle_failures(1, &reach, Runner::Vitest, first, |_, on| {
+                Ok(match on {
+                    true => (mutated, Report::default()),
+                    false => (clean, report_of(&[("test", true)])),
+                })
+            })
+            .unwrap();
+            status
+        };
+        assert_eq!(settle(TestRun::Passed, TestRun::TimedOut), TestRun::Failed);
+        assert_eq!(settle(TestRun::Passed, TestRun::Crashed), TestRun::Failed);
+        assert_eq!(
+            settle(TestRun::TimedOut, TestRun::Failed),
+            TestRun::TimedOut
+        );
     }
 
     #[test]
@@ -2292,6 +2430,7 @@ writeFileSync(out, JSON.stringify({ testResults: files.map((name) => ({ name, as
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            alone: Mutex::default(),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
@@ -2354,6 +2493,7 @@ process.exit(1);
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            alone: Mutex::default(),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
@@ -2447,7 +2587,7 @@ process.exit(1);
             Runner::Vitest,
             (TestRun::Passed, Report::default()),
             |_, mutated| {
-                assert!(mutated);
+                assert!(mutated, "nothing is left to check without the mutant");
                 let report = results.next().unwrap();
                 let failed = report.outcome.values().any(|passed| !passed);
                 let status = if failed {
@@ -2790,6 +2930,7 @@ process.exit(1);
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            alone: Mutex::default(),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
@@ -2825,6 +2966,7 @@ process.exit(1);
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            alone: Mutex::default(),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
@@ -2982,6 +3124,7 @@ fs.writeFileSync(report, JSON.stringify({ testResults: [{
             budget: Budget::default(),
             narrowed: OnceLock::new(),
             repeats: AtomicBool::new(false),
+            alone: Mutex::default(),
             copies: AtomicBool::new(false),
             shares: AtomicBool::new(false),
             whole: Mutex::default(),
