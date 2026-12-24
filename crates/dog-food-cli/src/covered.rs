@@ -45,7 +45,7 @@ struct Count {
 
 impl Count {
     fn percent(self) -> Option<f64> {
-        (self.total > 0).then(|| 100.0 * self.covered as f64 / self.total as f64)
+        (self.total > 0).then_some(100.0 * self.covered as f64 / self.total as f64)
     }
 
     fn below(self, floor: f64) -> bool {

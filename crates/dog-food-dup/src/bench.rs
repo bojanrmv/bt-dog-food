@@ -281,64 +281,6 @@ pub fn render(card: &Scorecard, seconds: Option<f64>) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn labels() -> Labels {
-        Labels::parse(
-            r#"{
-              "groups": [{ "id": "sum", "members": { "S.For": "for", "S.Linq": "linq", "S.While": "while" } }],
-              "pairs": [
-                { "id": "copy", "a": "A.F", "b": "B.F", "type": 1, "equal": true, "note": "copy" },
-                { "id": "near", "a": "N.Lt", "b": "N.Le", "type": 3, "equal": false, "note": "< vs <=" },
-                { "id": "decoy", "a": "D.X", "b": "D.Y", "type": 0, "equal": false, "note": "unrelated" }
-              ]
-            }"#,
-        )
-        .unwrap()
-    }
-
-    fn class(functions: &[&str], evidence: &str) -> Value {
-        serde_json::json!({
-            "evidence": evidence,
-            "copies": functions.iter().map(|f| serde_json::json!({ "function": f })).collect::<Vec<_>>()
-        })
-    }
-
-    #[test]
-    fn counts_found_missed_wrong_and_unlabelled_pairs() {
-        let report = serde_json::json!({ "classes": [
-            class(&["A.F", "B.F"], "syntax"),
-            class(&["S.For", "S.Linq"], "normalized"),
-            class(&["N.Lt", "N.Le"], "normalized"),
-            class(&["D.X", "D.Y"], "syntax"),
-            class(&["Q.One", "Q.Two"], "syntax"),
-        ]});
-        let card = score(&report, &labels());
-        assert_eq!(card.by_type[&1], (1, 1));
-        assert_eq!(card.by_type[&3], (1, 1));
-        assert_eq!(card.by_type[&4], (1, 3));
-        assert_eq!(card.by_group["sum"], (1, 3));
-        assert_eq!(card.missed.len(), 2);
-        assert_eq!(card.unrelated.len(), 1);
-        assert_eq!(card.equal_right, 1);
-        assert_eq!(card.equal_wrong.len(), 1, "the near miss was called equal");
-        assert_eq!(card.unlabelled, ["Q.One vs Q.Two"]);
-        assert!((card.recall() - 3.0 / 5.0).abs() < 1e-9);
-        assert!((card.precision() - 3.0 / 4.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn the_corpus_labels_parse_and_name_no_method_twice_in_a_group() {
-        let text = include_str!("../tests/corpus/csharp/cases.json");
-        let labels = Labels::parse(text).unwrap();
-        assert!(labels.groups.len() >= 10 && labels.pairs.len() >= 10);
-        let pairs = labels.pairs();
-        assert!(pairs.values().any(|l| l.kind == 4));
-    }
-}
-
 /// Findings on real code, labelled by hand by their class id: `real`
 /// (copies that do one thing and could share code) or `noise` (with why).
 /// Precision on real code is the real share of the labelled findings a
@@ -429,4 +371,62 @@ pub fn render_real(score: &RealScore, labels: &RealLabels) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels() -> Labels {
+        Labels::parse(
+            r#"{
+              "groups": [{ "id": "sum", "members": { "S.For": "for", "S.Linq": "linq", "S.While": "while" } }],
+              "pairs": [
+                { "id": "copy", "a": "A.F", "b": "B.F", "type": 1, "equal": true, "note": "copy" },
+                { "id": "near", "a": "N.Lt", "b": "N.Le", "type": 3, "equal": false, "note": "< vs <=" },
+                { "id": "decoy", "a": "D.X", "b": "D.Y", "type": 0, "equal": false, "note": "unrelated" }
+              ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn class(functions: &[&str], evidence: &str) -> Value {
+        serde_json::json!({
+            "evidence": evidence,
+            "copies": functions.iter().map(|f| serde_json::json!({ "function": f })).collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn counts_found_missed_wrong_and_unlabelled_pairs() {
+        let report = serde_json::json!({ "classes": [
+            class(&["A.F", "B.F"], "syntax"),
+            class(&["S.For", "S.Linq"], "normalized"),
+            class(&["N.Lt", "N.Le"], "normalized"),
+            class(&["D.X", "D.Y"], "syntax"),
+            class(&["Q.One", "Q.Two"], "syntax"),
+        ]});
+        let card = score(&report, &labels());
+        assert_eq!(card.by_type[&1], (1, 1));
+        assert_eq!(card.by_type[&3], (1, 1));
+        assert_eq!(card.by_type[&4], (1, 3));
+        assert_eq!(card.by_group["sum"], (1, 3));
+        assert_eq!(card.missed.len(), 2);
+        assert_eq!(card.unrelated.len(), 1);
+        assert_eq!(card.equal_right, 1);
+        assert_eq!(card.equal_wrong.len(), 1, "the near miss was called equal");
+        assert_eq!(card.unlabelled, ["Q.One vs Q.Two"]);
+        assert!((card.recall() - 3.0 / 5.0).abs() < 1e-9);
+        assert!((card.precision() - 3.0 / 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_corpus_labels_parse_and_name_no_method_twice_in_a_group() {
+        let text = include_str!("../tests/corpus/csharp/cases.json");
+        let labels = Labels::parse(text).unwrap();
+        assert!(labels.groups.len() >= 10 && labels.pairs.len() >= 10);
+        let pairs = labels.pairs();
+        assert!(pairs.values().any(|l| l.kind == 4));
+    }
 }

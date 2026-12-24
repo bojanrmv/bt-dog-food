@@ -1023,7 +1023,7 @@ impl Tally {
     pub fn score(&self) -> Option<f64> {
         let detected = self.killed + self.timeout;
         let valid = detected + self.survived + self.no_coverage;
-        (valid > 0).then(|| detected as f64 * 100.0 / valid as f64)
+        (valid > 0).then_some(detected as f64 * 100.0 / valid as f64)
     }
 }
 
