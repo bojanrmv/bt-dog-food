@@ -39,6 +39,7 @@ mod types;
 mod warm;
 mod worker;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -281,6 +282,9 @@ pub struct RunResult {
     pub retries: usize,
     /// Tests that fail without mutants, left out.
     pub set_aside: Vec<String>,
+    /// Tests that passed in the run without mutants and failed without one later,
+    /// left out from there on.
+    pub unsteady: BTreeSet<String>,
     /// Killed in a run whose tests did not all report (the test host crashed
     /// or was stopped): a failing test decided it, but the crash may have.
     pub crash_kills: BTreeSet<usize>,
@@ -886,6 +890,11 @@ pub trait Engine: Sync {
     /// that it survives.
     fn keeps_state(&self, _mutant: usize) -> bool {
         false
+    }
+    /// The tests that turned out to fail with no mutant on, after they passed in the
+    /// run without mutants.
+    fn unsteady(&self) -> BTreeSet<String> {
+        BTreeSet::new()
     }
     /// Where a run given a test file leaves out the tests it is not for: the files
     /// (as in `Reach::home`) where it cannot. `None` when it never does.
@@ -1662,9 +1671,23 @@ fn run_language(
     untested_by_skipped(&prepared, &candidates, result);
     untested_by_failing(judged_by_failing, result);
     result.notes.extend(prepared.engine.notes());
+    result.notes.extend(unsteady_note(&result.unsteady));
     mark_untested(&prepared.files, result, Untested::TestRuns);
     let engine = prepared.engine.as_ref();
     Ok(learned(&reach, scope, engine, result, &killers))
+}
+
+/// Which tests turned out to fail without a mutant, each under one name.
+fn unsteady_note(unsteady: &BTreeSet<String>) -> Option<String> {
+    let grouped = unsteady.iter().filter(|test| test.contains(" > "));
+    let also: BTreeSet<String> = grouped.map(|test| test.replace(" > ", " ")).collect();
+    let tests: Vec<&String> = unsteady.iter().filter(|t| !also.contains(*t)).collect();
+    (!tests.is_empty()).then(|| {
+        format!(
+            "{} tests passed in the run without mutants and fail without one when only their file runs; they kill no mutant: {tests:?}",
+            tests.len()
+        )
+    })
 }
 
 /// What to remember about the mutants besides their outcomes.
@@ -2158,7 +2181,9 @@ fn test_mutants(
         .filter(|id| !stuck.contains(id))
         .copied()
         .collect();
-    let decided = together::modules(engine, &left, reach, options, result, &mut killers)?;
+    let mut steady = Cow::Borrowed(reach);
+    let decided = settle_modules(engine, &left, &mut steady, options, result, &mut killers)?;
+    let reach = &*steady;
     keep(result, &killers);
     solo.retain(|id| !decided.contains(id));
     fresh.extend(solo.iter().filter(|id| engine.keeps_state(**id)));
@@ -2199,6 +2224,39 @@ fn test_mutants(
     note_partial(&reached, reach, &tried, result);
     note_passed(tried, result);
     Ok(killers)
+}
+
+/// How often the search among mutants of module code starts again without the tests
+/// it found to fail with no mutant on.
+const SEARCHES: usize = 4;
+
+/// Tries the mutants of `solo` that are reached while modules load, many at a time;
+/// returns the decided ones. Tests that turn out to fail with no mutant on are left
+/// out from there on, as those that failed in the run without mutants.
+fn settle_modules(
+    engine: &dyn Engine,
+    solo: &[usize],
+    reach: &mut Cow<Reach>,
+    options: &Options,
+    result: &mut RunResult,
+    killers: &mut Killers,
+) -> Result<BTreeSet<usize>, String> {
+    result.unsteady.extend(engine.unsteady());
+    let mut decided = BTreeSet::new();
+    let mut left = solo.to_vec();
+    for _ in 0..SEARCHES {
+        if !result.unsteady.is_subset(&reach.failing) {
+            reach.to_mut().failing.extend(result.unsteady.clone());
+        }
+        let (found, unsteady) = together::modules(engine, &left, reach, options, result, killers)?;
+        left.retain(|id| !found.contains(id));
+        decided.extend(found);
+        if unsteady.is_empty() {
+            break;
+        }
+        result.unsteady.extend(unsteady);
+    }
+    Ok(decided)
 }
 
 /// Records what came of a solo run; returns the mutant when the run cannot
@@ -3367,6 +3425,15 @@ mod tests {
             assert_eq!(result.outcomes[&4], Outcome::Timeout);
             assert_eq!(result.retries, runs - 1);
         }
+    }
+
+    #[test]
+    fn an_unsteady_test_is_named_once() {
+        let tests = ["a > b", "a b", "alone"].map(String::from);
+        let note = unsteady_note(&tests.into()).unwrap();
+        assert!(note.starts_with("2 tests"), "{note}");
+        assert!(note.ends_with(r#"["a > b", "alone"]"#), "{note}");
+        assert_eq!(unsteady_note(&BTreeSet::new()), None);
     }
 
     #[test]

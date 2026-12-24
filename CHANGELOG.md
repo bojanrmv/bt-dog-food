@@ -4,6 +4,11 @@ What each version changed for people who use `dgf`. A version is not released wi
 
 ## 0.1.13
 
+Faster:
+
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`, where many mutants are in code that runs while modules load: a test that passed in the run without mutants and later fails with no mutant to blame no longer gives each of these mutants a run of its own with every test. Its file runs twice with no mutant on; when it fails both times, it is left out, and a note names it.
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`, from 2,000 mutants on: a mutant that passed seven tests goes on to the runs that have many mutants on, where it tried all its other tests one at a time first, dozens for code that many tests reach. When a test fails in such a run, the mutants it reaches try only the tests that failed.
+
 Fixed:
 
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a mutant no longer counts as killed by a test that fails now and then as the first of its process, or that passes only after another test file ran in the same process. A test's first failure counts when it passes without the mutant and fails with it again. A test that fails when only its file runs kills nothing, and a note names it. Verdicts of such mutants no longer change from run to run.
@@ -24,7 +29,6 @@ Faster:
 - `dgf mutate --run` with `ng test`, and with Vitest 3 or later and `isolate: false`: the loads that find out which of many mutants a test noticed leave out the slowest tests of a file, unless one of those noticed something. A kill is checked with the quickest test that failed.
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a test process that a mutant's endless loop blocks ends by itself after a few seconds of processor time, and the run goes on without it. The whole run waited for its time limit, which can be more than a minute where it has many tests.
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`, where hundreds of mutants are in code that runs while modules load: finding the ones a test noticed takes far fewer loads of test files. A search asks each file only about the mutants it reaches, in steps of 64, 8 and 1, and finds what all its tests noticed at once, where every round found what one test noticed.
-- `dgf mutate --run` with Vitest 3 or later, and with `ng test`, from 2,000 mutants on: a mutant that passed seven tests goes on to the runs that have many mutants on, where it tried all its other tests one at a time first, dozens for code that many tests reach. When a test fails in such a run, the mutants it reaches try only the tests that failed.
 
 Changed:
 
