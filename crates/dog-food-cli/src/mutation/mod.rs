@@ -2896,7 +2896,7 @@ mod tests {
     }
 
     /// Options for a run in `root`, with every default.
-    fn options(root: &std::path::Path) -> Options {
+    pub fn options(root: &std::path::Path) -> Options {
         Options {
             root: root.to_path_buf(),
             jobs: 1,

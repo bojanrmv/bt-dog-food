@@ -16,6 +16,7 @@ Faster:
 - `dgf mutate --run` on Angular: a mutant that leaves out a constructor's statement no longer changes the type of a property that has none written down (`readonly page;`). The component's template then did not compile, the error named no mutant, and dgf built the tests again and again, with half of the mutants each time, to find the cause.
 - `dgf mutate --run` with `ng test`, and with Vitest 3 or later and `isolate: false`: the loads that find out which of many mutants a test noticed leave out the slowest tests of a file, unless one of those noticed something. A kill is checked with the quickest test that failed.
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a test process that a mutant's endless loop blocks ends by itself after a few seconds of processor time, and the run goes on without it. The whole run waited for its time limit, which can be more than a minute where it has many tests.
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`, where hundreds of mutants are in code that runs while modules load: finding the ones a test noticed takes far fewer loads of test files. A search asks each file only about the mutants it reaches, in steps of 64, 8 and 1, and finds what all its tests noticed at once, where every round found what one test noticed.
 
 Changed:
 
@@ -27,6 +28,7 @@ Changed:
 Fixed:
 
 - `dgf mutate --run` on TypeScript and JavaScript: a mutant in a module that a test imports as it runs (`await import(...)`, a lazy route) could survive although another test notices it. Such a module loads once for its process, in the first test that needs it, and only that test was tried. Now every test that can notice it is.
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`: one test that failed in a run that confirms many survivors, by itself or because several mutants were on together, no longer gives each mutant of that run a run of its own with every test. With a large test suite that took hours.
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a mutant no longer counts as killed because another mutant left something behind that makes a later test fail, or because a test fails now and then while the machine is busy. The first failure of a test was never checked; now the test has to pass again without the mutant.
 - `dgf mutate --run`: a mutant counts as *timeout* only when it ran out of time twice. One run was enough when a processor was free meanwhile, although a test process that had just started, or a slow file, lock or database, could be the reason; such a mutant counted as detected and could hide a missing test. A new C# test process also runs one quick test without a mutant first, so that its start no longer counts against the mutants. Some *timeout* results become *survived* or *killed*.
 
