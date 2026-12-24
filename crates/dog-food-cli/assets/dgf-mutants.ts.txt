@@ -38,6 +38,11 @@ function __dgfRuns(): boolean {
   return true;
 }
 
+// Returns, though its type says it never does: the compiler then takes no type from the mutated branch of a statement that ends with it.
+function __dgfEnd(): never {
+  return undefined as never;
+}
+
 // The path of a file as dgf has it: from the package's folder, with forward slashes.
 function __dgfPath(root: string, file: string): string {
   const path = file.split(String.fromCharCode(92)).join("/");
