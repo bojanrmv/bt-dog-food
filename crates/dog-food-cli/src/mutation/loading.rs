@@ -186,9 +186,10 @@ impl Search<'_> {
         let files = noticed_in(&results, tests.as_ref(), self.reach());
         debug!(
             "together",
-            "{tag}: {} mutants on at once were noticed in {} test files",
+            "{tag}: {} mutants on at once were noticed in {} test files, by {:?}",
             ids.len(),
-            files.len()
+            files.len(),
+            failed_of_run(&results, self.reach())
         );
         Some((results, files))
     }
@@ -684,6 +685,16 @@ fn without(mut part: Vec<usize>, noticed: &HashSet<usize>) -> Vec<Vec<usize>> {
 fn split((file, ids): &Load, most: usize) -> Vec<Load> {
     let some = ids.chunks(most);
     some.map(|ids| (file.clone(), ids.to_vec())).collect()
+}
+
+/// The first tests that failed in a run, for the debug log.
+fn failed_of_run<'r>(results: &'r TestResults, reach: &Reach) -> Vec<&'r String> {
+    let failed = results.outcome.iter().filter(|(_, passed)| !**passed);
+    let mut failed: Vec<&String> = failed.map(|(test, _)| test).collect();
+    failed.retain(|test| !reach.failing.contains(*test));
+    failed.sort_unstable();
+    failed.truncate(6);
+    failed
 }
 
 /// The files of the tests (of `tests`, or of all) that did not pass, but for
