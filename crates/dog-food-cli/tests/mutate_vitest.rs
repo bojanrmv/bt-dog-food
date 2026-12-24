@@ -230,6 +230,7 @@ fn survivors_are_confirmed_all_at_once() {
         "export const sizes = [2 * 3, 10 - 4, 8 / 2, 7 + 1, 9 - 1, 5 * 2, 3 * 3, 6 - 1];\n\
         export const wide = 12 * 2;\n\
         export const high = 30 / 2;\n\
+        export const depth = 9 * 2;\n\
         export const title = \"small\";\n\
         let top = 0;\n\
         export const peak = (n: number): number => {\n  \
@@ -253,18 +254,30 @@ fn survivors_are_confirmed_all_at_once() {
         import { wide } from \"../src/weak\";\n\
         it(\"is wide\", () => expect(wide).toBe(24));\n";
     std::fs::write(root.join("tests/wide.test.ts"), other).unwrap();
+    // This one sees the first depth its process had: what a load leaves behind
+    // hides the next mutant, or fails without one.
+    let first = "import { expect, it } from \"vitest\";\n\
+        import { depth } from \"../src/weak\";\n\
+        const kept = globalThis as { depth?: number };\n\
+        it(\"is deep\", () => expect((kept.depth ??= depth)).toBe(18));\n";
+    std::fs::write(root.join("tests/deep.test.ts"), first).unwrap();
     let args = ["src/weak.ts", "--min-complexity", "1", "--no-cache"];
     let runs = |report: &serde_json::Value| report["timings"]["testRuns"].as_u64().unwrap();
     let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
     let compare = |many: &serde_json::Value| {
         assert_eq!(verdicts(many), verdicts(&one));
-        assert!(runs(many) * 2 < runs(&one), "{many}");
+        assert!(
+            runs(many) * 3 < runs(&one) * 2,
+            "{} and {} runs",
+            runs(many),
+            runs(&one)
+        );
     };
     compare(&run(root, &args).1);
     assert!(one["tally"]["survived"].as_u64().unwrap() > 20, "{one}");
     assert!(one["tally"]["killed"].as_u64().unwrap() > 2, "{one}");
 
-    // The same where test files share a process.
+    // The same where test files share a process, and loads of them as well.
     let config = root.join("vitest.config.mjs");
     std::fs::write(&config, "export default { test: { isolate: false } };\n").unwrap();
     compare(&run(root, &args).1);

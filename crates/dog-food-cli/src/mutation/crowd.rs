@@ -82,6 +82,25 @@ pub fn apart(ids: &[usize], reach: &Reach, most: usize) -> Vec<Vec<usize>> {
     groups.into_iter().map(|group| group.mutants).collect()
 }
 
+/// `ids` in groups whose code does not overlap, where any two of a group have at
+/// least `gap` - 1 others between them.
+pub fn far_apart(ids: &[usize], reach: &Reach, gap: usize) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(Group, usize)> = Vec::new();
+    let known = |id: &usize| Some((*id, reach.sites.get(id)?));
+    for (n, (id, site)) in ids.iter().filter_map(known).enumerate() {
+        let fits = |(group, last): &(Group, usize)| last + gap <= n && group.is_clear_of(site);
+        let place = groups.iter().position(fits).unwrap_or_else(|| {
+            groups.push((Group::default(), n));
+            groups.len() - 1
+        });
+        let (group, last) = &mut groups[place];
+        group.mutants.push(id);
+        group.code.push(site);
+        *last = n;
+    }
+    groups.into_iter().map(|(group, _)| group.mutants).collect()
+}
+
 /// The mutants of `group` that nothing noticed in one run with all of them on.
 fn once(runner: &Runner, group: &[usize], tag: &str) -> Passed {
     let of = |id: &usize| {
@@ -189,6 +208,19 @@ mod tests {
         let small = apart(&[1, 2, 3, 4, 5], &reach, 2);
         assert_eq!(small, [vec![1, 3], vec![2, 5], vec![4]]);
         assert!(apart(&[9], &reach, 9).is_empty(), "nothing known of it");
+    }
+
+    #[test]
+    fn neighbours_are_never_on_together() {
+        let mut reach = Reach::default();
+        for id in 0..6 {
+            reach.sites.insert(id, ("a.ts".into(), id..id + 1));
+        }
+        reach.sites.insert(6, ("a.ts".into(), 0..6));
+        let ids: Vec<usize> = (0..7).collect();
+        let groups = far_apart(&ids, &reach, 3);
+        assert_eq!(groups, [vec![0, 3], vec![1, 4], vec![2, 5], vec![6]]);
+        assert!(far_apart(&[], &reach, 3).is_empty());
     }
 
     #[test]

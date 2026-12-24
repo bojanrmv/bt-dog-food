@@ -90,6 +90,8 @@ pub struct NodeTests {
 
 /// What a run says it needs dgf's own Vitest runner for.
 const OWN_RUNNER: [&str; 4] = ["DGF_ATTEMPTS", "DGF_ALONE", "DGF_ONLY", "DGF_FAILING"];
+/// Set for loads that may share a process where test files do.
+const LOADS_SHARE: &str = "DGF_LOADS_SHARE";
 
 /// The test files a run narrowed to the mutated files takes.
 #[derive(Debug, PartialEq, Eq)]
@@ -563,6 +565,7 @@ impl NodeTests {
         let mut reports = Vec::new();
         let mut most_free = 0;
         let env = &self.with_names(env)[..];
+        let has = |names: &[&str]| env.iter().any(|(name, _)| names.contains(name));
         let files = match self.narrowed.get() {
             Some(every) if files.is_empty() => &every.files,
             _ => files,
@@ -581,8 +584,8 @@ impl NodeTests {
                     free: &free,
                     files: &files,
                     env,
-                    own: env.iter().any(|(name, _)| OWN_RUNNER.contains(name)),
-                    alone: env.iter().any(|(name, _)| *name == "DGF_ALONE"),
+                    own: has(&OWN_RUNNER),
+                    alone: has(&["DGF_ALONE"]) && !has(&[LOADS_SHARE]),
                     report: &report,
                     log: &log,
                     folder,
@@ -1405,6 +1408,10 @@ impl Engine for NodeTests {
         self.confirms_together() && !self.shares.load(Ordering::Relaxed)
     }
 
+    fn loads_share(&self) -> bool {
+        self.shares.load(Ordering::Relaxed)
+    }
+
     fn crowd(
         &self,
         mutants: &[usize],
@@ -1453,6 +1460,7 @@ impl Engine for NodeTests {
         loads: &[Load],
         reach: &Reach,
         _jobs: usize,
+        apart: bool,
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {
@@ -1478,7 +1486,7 @@ impl Engine for NodeTests {
                 std::fs::write(path("failing.json"), failing)
             })
             .map_err(|err| err.to_string())?;
-        let env = [
+        let mut env = vec![
             ("DGF_ALONE", path("alone.txt")),
             ("DGF_ALONE_TAKEN", path("taken")),
             ("DGF_ALONE_SAID", path("said.txt")),
@@ -1486,6 +1494,9 @@ impl Engine for NodeTests {
             ("DGF_FAILING", path("failing.json")),
             ("DGF_WHOLE", self.whole_list()),
         ];
+        if !apart {
+            env.push((LOADS_SHARE, "1".to_string()));
+        }
         let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();
         self.run(&copies, &env, limit, &folder)?;
         let said = std::fs::read_to_string(path("said.txt")).unwrap_or_default();

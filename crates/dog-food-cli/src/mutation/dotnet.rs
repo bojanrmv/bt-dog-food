@@ -1249,6 +1249,7 @@ impl Engine for Dotnet {
         loads: &[Load],
         reach: &Reach,
         jobs: usize,
+        _apart: bool,
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {

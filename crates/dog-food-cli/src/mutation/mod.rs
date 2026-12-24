@@ -933,6 +933,13 @@ pub trait Engine: Sync {
         false
     }
 
+    /// Whether loads can share processes, with new modules for each: much
+    /// quicker, but a test can see what an earlier load left behind, so what they
+    /// say needs to be checked.
+    fn loads_share(&self) -> bool {
+        false
+    }
+
     /// One run with all of `mutants` on from the start, of `tests` or of every
     /// test, which also says which of them took effect; `None` where a run
     /// takes one mutant. `stops`: a test file is over once a test of it failed.
@@ -950,12 +957,14 @@ pub trait Engine: Sync {
 
     /// Loads test files in one run, each load in a process of its own with its
     /// mutants on from the start; what came of them, however the run ended. A
-    /// mutant that tests reach needs only those of its files.
+    /// mutant that tests reach needs only those of its files. Without `apart`,
+    /// loads may share processes ([`Engine::loads_share`]).
     fn load_alone(
         &self,
         _loads: &[together::Load],
         _reach: &Reach,
         _jobs: usize,
+        _apart: bool,
         _limit: Duration,
         _tag: &str,
     ) -> Result<together::Loads, String> {

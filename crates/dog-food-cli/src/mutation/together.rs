@@ -187,6 +187,10 @@ fn most_time(options: &Options) -> Duration {
     MOST_TIME.mul_f64(options.timeouts.factor) * options.jobs.max(1) as u32
 }
 
+/// How much longer they may take where they share processes: starting those is
+/// most of such a run.
+const SHARED: u32 = 3;
+
 /// `mutants` in groups that each make one run in `jobs` processes.
 fn groups(mutants: Vec<Alone>, options: &Options) -> Vec<Vec<Alone>> {
     let most = most_time(options);
@@ -385,7 +389,7 @@ fn run(runner: &Runner, group: &[Alone], others: &[(String, usize)], tag: &str) 
     // The others take no longer than the mutants whose files they are.
     let time: Duration = group.iter().map(|one| one.time).sum();
     let limit = time * if others.is_empty() { 1 } else { 2 } + runner.timeouts.extra;
-    run_loads(runner, &loads, limit, tag)
+    run_loads(runner, &loads, true, limit, tag)
 }
 
 /// What came of `loads`, whose mutants need every test of the files, in runs
@@ -396,30 +400,36 @@ pub fn load(runner: &Runner, options: &Options, loads: &[Load], tag: &str) -> Lo
         let limit = runner.timeouts.limit(runner.reach, Some(&tests));
         limit.saturating_sub(runner.timeouts.extra)
     };
+    let shared = if runner.engine.loads_share() {
+        SHARED
+    } else {
+        1
+    };
+    let most = most_time(options) * shared;
     let mut said = Loads::default();
     let mut from = 0;
     while from < loads.len() {
         let mut taken = time(&loads[from]);
         let mut to = from + 1;
-        while to < loads.len() && taken + time(&loads[to]) <= most_time(options) {
+        while to < loads.len() && taken + time(&loads[to]) <= most {
             taken += time(&loads[to]);
             to += 1;
         }
         let limit = taken + runner.timeouts.extra;
         let tag = format!("{tag}-{to}");
-        said.extend(run_loads(runner, &loads[from..to], limit, &tag));
+        said.extend(run_loads(runner, &loads[from..to], false, limit, &tag));
         from = to;
     }
     said
 }
 
-fn run_loads(runner: &Runner, loads: &[Load], limit: Duration, tag: &str) -> Loads {
+fn run_loads(runner: &Runner, loads: &[Load], apart: bool, limit: Duration, tag: &str) -> Loads {
     let ran = runner.within_budget(
         limit,
         |limit| {
             runner
                 .engine
-                .load_alone(loads, runner.reach, runner.places, limit, tag)
+                .load_alone(loads, runner.reach, runner.places, apart, limit, tag)
         },
         |_| false,
     );
