@@ -189,7 +189,7 @@ dgf mutate [OPTIONS] [PATHS]...
 | `--jobs <N>` | Test runs at the same time | `jobs` in `dgf.toml`, else CPU cores − 1 |
 | `--build-jobs <N>` | Projects `dotnet build` builds at the same time (`-m:N`) | all cores |
 | `--low-priority` | Run dgf, its builds and tests below normal priority | off |
-| `--max-minutes <N>` | Stop after this long, keep what was tested, exit with code 4 | no limit |
+| `--max-minutes <N>` | Stop after this long, keep what was tested, exit with code 4; 0 is no limit | `max_minutes` in dgf.toml, else no limit |
 | `--fail-under <PERCENT>` (also `--break-at`) | Exit with code 1 when the mutation score is lower | `thresholds.break` in `dgf.toml` |
 | `--timeout-factor <N>`, `--timeout-ms <MS>` | A test run counts as hanging after (startup + its tests' time) × N + MS | 1.5 and 5000 |
 | `--sandbox closure\|full` | Copy only the projects the tests need, or the whole repository | `closure` |

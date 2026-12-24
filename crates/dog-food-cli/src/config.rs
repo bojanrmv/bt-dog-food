@@ -67,7 +67,7 @@ warn = 10
 # exclude_test_projects = ["**/*.Acceptance.Tests.csproj", "**/*.IntegrationTests.csproj"]
 # Where results are kept; an absolute path shares them between clones and worktrees.
 # cache_dir = ".dgf/mutation-cache"
-# Stop after this many minutes, keep what was tested, and exit with code 4.
+# Stop after this many minutes, keep what was tested, and exit with code 4 (0: no limit).
 # max_minutes = 45
 # "closure": copy only the projects the tests need (default); "full": the whole repository.
 # sandbox = "closure"

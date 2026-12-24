@@ -308,7 +308,8 @@ struct MutateArgs {
     /// Leave out test projects matching this glob, such as "**/*.Acceptance.Tests.csproj" (repeatable)
     #[arg(long, value_name = "GLOB")]
     exclude_test_project: Vec<String>,
-    /// Stop after this many minutes, keep what was tested, and exit with code 4
+    /// Stop after this many minutes, keep what was tested, and exit with code 4;
+    /// 0 is no limit, whatever dgf.toml says
     #[arg(long, value_name = "N")]
     max_minutes: Option<f64>,
     /// What the sandbox copies [default: `sandbox` in dgf.toml, else closure]

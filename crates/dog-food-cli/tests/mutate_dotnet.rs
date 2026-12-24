@@ -677,7 +677,7 @@ fn mutation_runs_on_a_dotnet_solution() {
     assert_ne!(sandbox(&filtered), sandbox(&everything));
 
     // No time left: exit code 4, nothing tested, nothing lost.
-    let (code, late) = run(root, &["--no-cache", "--max-minutes", "0"]);
+    let (code, late) = run(root, &["--no-cache", "--max-minutes", "0.0001"]);
     assert_eq!(code, 4, "{late}");
     assert_eq!(late["budgetHit"], true);
     assert_eq!(tallied(&late, "untested"), total as u64, "{late}");
