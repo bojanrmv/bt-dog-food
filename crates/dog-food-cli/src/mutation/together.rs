@@ -32,6 +32,16 @@ pub struct Loads {
     on: HashSet<(usize, String)>,
 }
 
+/// How the loads of a run go.
+#[derive(Clone, Copy)]
+pub enum Kind<'a> {
+    /// Each in a process of its own.
+    Apart,
+    /// They may share processes ([`Engine::loads_share`]), and take only these
+    /// tests of their files, where the runner can choose.
+    Shared(&'a BTreeSet<String>),
+}
+
 /// A load of a test file (C#: a new process for a test class), and the mutants
 /// on in it.
 pub type Load = (String, Vec<usize>);
@@ -389,15 +399,25 @@ fn run(runner: &Runner, group: &[Alone], others: &[(String, usize)], tag: &str) 
     // The others take no longer than the mutants whose files they are.
     let time: Duration = group.iter().map(|one| one.time).sum();
     let limit = time * if others.is_empty() { 1 } else { 2 } + runner.timeouts.extra;
-    run_loads(runner, &loads, true, limit, tag)
+    run_loads(runner, &loads, Kind::Apart, limit, tag)
 }
 
-/// What came of `loads`, whose mutants need every test of the files, in runs
-/// that each take about as long as one of [`groups`].
-pub fn load(runner: &Runner, options: &Options, loads: &[Load], tag: &str) -> Loads {
+/// What came of `loads` with the tests of `only`, in runs that each take about as
+/// long as one of [`groups`].
+pub fn load(
+    runner: &Runner,
+    options: &Options,
+    loads: &[Load],
+    only: &BTreeSet<String>,
+    tag: &str,
+) -> Loads {
+    let whole = runner.engine.whole_files();
     let time = |(file, _): &Load| {
-        let tests = runner.reach.tests_of(std::slice::from_ref(file));
-        let limit = runner.timeouts.limit(runner.reach, Some(&tests));
+        let mut tests = runner.reach.tests_of(std::slice::from_ref(file));
+        tests.retain(|test| only.contains(test));
+        let limit = runner
+            .timeouts
+            .limit_in(runner.reach, Some(&tests), whole.as_ref());
         limit.saturating_sub(runner.timeouts.extra)
     };
     let shared = if runner.engine.loads_share() {
@@ -417,19 +437,25 @@ pub fn load(runner: &Runner, options: &Options, loads: &[Load], tag: &str) -> Lo
         }
         let limit = taken + runner.timeouts.extra;
         let tag = format!("{tag}-{to}");
-        said.extend(run_loads(runner, &loads[from..to], false, limit, &tag));
+        said.extend(run_loads(
+            runner,
+            &loads[from..to],
+            Kind::Shared(only),
+            limit,
+            &tag,
+        ));
         from = to;
     }
     said
 }
 
-fn run_loads(runner: &Runner, loads: &[Load], apart: bool, limit: Duration, tag: &str) -> Loads {
+fn run_loads(runner: &Runner, loads: &[Load], kind: Kind, limit: Duration, tag: &str) -> Loads {
     let ran = runner.within_budget(
         limit,
         |limit| {
             runner
                 .engine
-                .load_alone(loads, runner.reach, runner.places, apart, limit, tag)
+                .load_alone(loads, runner.reach, runner.places, kind, limit, tag)
         },
         |_| false,
     );
