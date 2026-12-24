@@ -379,7 +379,7 @@ impl Cache {
             .filter(|m| matches!(m.outcome, Outcome::Killed | Outcome::Timeout))
             .count();
         let counted = entry.mutants.iter().filter(|m| m.outcome.counts()).count();
-        (counted > 0).then(|| (detected as f64 * 100.0 / counted as f64, counted))
+        (counted > 0).then_some((detected as f64 * 100.0 / counted as f64, counted))
     }
 }
 
