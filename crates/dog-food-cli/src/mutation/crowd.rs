@@ -12,7 +12,11 @@ use std::ops::Range;
 use super::{Ran, Reach, Runner, TestResults, TestRun};
 
 /// Fewer than this are as quick one at a time.
-const FEWEST: usize = 4;
+pub const FEWEST: usize = 4;
+
+/// In the runs that decide, a mutant's nearest neighbours that are on have so many
+/// others between them, less one: one mutant can hide what another next to it does.
+pub const APART: usize = 4;
 
 /// Where a mutant's code is: its file and the bytes a switch replaced.
 pub type Site = (String, Range<usize>);
