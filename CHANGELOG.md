@@ -16,6 +16,7 @@ Changed:
 - `dgf mutate --run` saves results while it runs, about once a minute and after each language. A run that is stopped from outside, or a machine that restarts, loses only the last minutes: the same command goes on from there. They were saved only at the end.
 - `dgf mutate --max-minutes 0` and `max_minutes = 0` mean no limit, so one run can go without the limit in dgf.toml. The run stopped at once before.
 - `dgf mutate --run` tells apart how many mutants come from the cache and how many are ignored. Both counted as cached before, even with `--no-cache`.
+- `dgf mutate --run` shows how many mutants are tested and how many are left, the test runs that ended and that go on, and the time: `812 of 3410 mutants tested, 2598 left; 96 test runs, 3 going on; 4:12`. It showed only the number of test runs. Where the output is no terminal, a line comes every 30 seconds instead of one for each test run.
 
 Fixed:
 

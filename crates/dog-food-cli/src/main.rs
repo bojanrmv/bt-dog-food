@@ -934,6 +934,7 @@ fn mutation_options(args: &MutateArgs, settings: &Settings) -> mutation::Options
             &settings.config_dir,
         ),
         budget: mutation::Budget::minutes(args.max_minutes.or(config.max_minutes)),
+        meter: mutation::meter::Meter::default(),
         root,
     }
 }
