@@ -351,6 +351,55 @@ fn a_module_that_a_test_imports_is_not_only_for_that_test() {
     compare();
 }
 
+/// A mutant that ends the test runner takes the turn of the test files after it:
+/// they get another one together, in a new one that stays, not a run for each of their mutants.
+#[test]
+fn a_runner_that_ends_costs_the_other_mutants_no_run_of_their_own() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-ends");
+    install(root);
+    remove_sample_code(root);
+    let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+    let ends = "const parts = [\"a\", \"b\"];\n\
+        if (parts.length > 5) process.kill(process.ppid, \"SIGKILL\");\n\
+        export const size = parts.length;\n";
+    write("src/ends.ts", ends);
+    let import = "import { expect, it } from \"vitest\";\n";
+    let test = "import { size } from \"../src/ends\";\n\
+        it(\"has a size\", () => expect(size).toBe(2));\n";
+    write("tests/ends.test.ts", &format!("{import}{test}"));
+    for n in 0..6 {
+        let values = (1..5).map(|i| format!("{} * {i}", n + 2));
+        let values: Vec<String> = values.collect();
+        let code = format!("export const list{n} = [{}];\n", values.join(", "));
+        write(&format!("src/list{n}.ts"), &code);
+        let all: Vec<String> = (1..5).map(|i| ((n + 2) * i).to_string()).collect();
+        let test = format!(
+            "{import}import {{ list{n} }} from \"../src/list{n}\";\n\
+            it(\"lists {n}\", () => expect(list{n}).toEqual([{}]));\n",
+            all.join(", ")
+        );
+        write(&format!("tests/list{n}.test.ts"), &test);
+    }
+    write(
+        "vitest.config.mjs",
+        "export default { test: { isolate: false } };\n",
+    );
+    let (_, report) = run(root, &["src", "--min-complexity", "1", "--no-cache"]);
+    let count = |verdict: &str| {
+        let found = verdicts(&report);
+        found.iter().filter(|v| v.ends_with(verdict)).count()
+    };
+    let counts = ["killed", "survived", "runtime-error"].map(|v| count(&format!("\"{v}\"")));
+    assert_eq!(counts, [25, 10, 2], "{report}");
+    // One for each mutant, and those of the search: 48.
+    let runs = report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs < 35, "{runs} test runs: {report}");
+}
+
 /// Many survivors at once, with some among them that a test does notice in a
 /// new process: the verdicts are those of a run per mutant.
 #[test]
