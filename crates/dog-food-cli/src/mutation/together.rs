@@ -293,7 +293,8 @@ pub const NO_MUTANT: usize = 1 << 31;
 /// Runs the mutants of `solo` that are reached while modules load, many in one
 /// run, and records what came of them; returns the ones that are decided. Each
 /// test file loads its modules itself here, so the files that loaded a mutant
-/// without mutants are all that can notice it.
+/// without mutants are all that can notice it. The tests it returns too failed with
+/// no mutant on: the others need another try without them.
 pub fn modules(
     engine: &dyn Engine,
     solo: &[usize],
@@ -301,24 +302,26 @@ pub fn modules(
     options: &Options,
     result: &mut RunResult,
     killers: &mut HashMap<usize, Vec<String>>,
-) -> Result<BTreeSet<usize>, String> {
+) -> Result<(BTreeSet<usize>, BTreeSet<String>), String> {
     if options.no_mix {
-        return Ok(BTreeSet::new());
+        return Ok(Default::default());
     }
     let runner = Runner::new(engine, reach, options);
     let outside = solo.iter().filter(|id| reach.outside.contains(id));
     let outside: Vec<usize> = outside.copied().collect();
     let alone = |id: &usize| Alone::of(*id, engine, reach, &options.timeouts);
     let (mut survived, mut killed) = (Tests::new(), Tests::new());
+    let mut unsteady = BTreeSet::new();
     for batch in engine.batches(&outside, reach, options.jobs) {
         let mutants: Vec<Alone> = batch.mutants.iter().map(alone).collect();
-        let decided = loading::at_once(&runner, options, &mutants, batch.tests);
-        survived.extend(decided.0);
-        killed.extend(decided.1);
+        let found = loading::at_once(&runner, options, &mutants, batch.tests);
+        survived.extend(found.survived);
+        killed.extend(found.killed);
+        unsteady.extend(found.unsteady);
     }
     // Where test files share a process, a module loads under the first one that
     // needs it: only a run with every test decides about the others.
-    if engine.loads_apart() {
+    if engine.loads_apart() && unsteady.is_empty() {
         let open = |one: &Alone| !survived.contains_key(&one.id) && !killed.contains_key(&one.id);
         let left = outside.iter().map(alone).filter(open).collect();
         let (alone, failed_by) = survivors_of_loading(&runner, groups(left, options));
@@ -333,6 +336,18 @@ pub fn modules(
         survived.len(),
         killed.len()
     );
+    let (started, _) = runner.finish();
+    result.test_runs += started;
+    Ok((record(survived, killed, result, killers), unsteady))
+}
+
+/// Records these; returns the mutants.
+fn record(
+    survived: Tests,
+    killed: Tests,
+    result: &mut RunResult,
+    killers: &mut HashMap<usize, Vec<String>>,
+) -> BTreeSet<usize> {
     let decided = survived.keys().chain(killed.keys()).copied().collect();
     for (id, passed) in survived {
         result.outcomes.insert(id, Outcome::Survived);
@@ -342,9 +357,7 @@ pub fn modules(
         result.outcomes.insert(id, Outcome::Killed);
         killers.insert(id, tests.into_iter().collect());
     }
-    let (started, _) = runner.finish();
-    result.test_runs += started;
-    Ok(decided)
+    decided
 }
 
 /// Mutant to tests.

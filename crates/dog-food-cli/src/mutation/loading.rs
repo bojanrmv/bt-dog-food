@@ -63,6 +63,12 @@ struct Search<'a> {
     reached: HashMap<String, BTreeSet<usize>>,
     /// Mutants that a test notices only together with others.
     separate: Vec<usize>,
+    /// The test files that ran with no mutant on, since nothing explained why they
+    /// failed.
+    asked: BTreeSet<String>,
+    /// The tests that failed there. The search ends with the first ones: they have
+    /// to be left out of all it does.
+    unsteady: BTreeSet<String>,
     /// Whether the last run was noticed in at most [`FEW_FILES`].
     few: bool,
     runs: AtomicUsize,
@@ -70,16 +76,25 @@ struct Search<'a> {
     told: usize,
 }
 
-/// Tries `mutants` all at once, where that takes less than one at a time. Returns
-/// the ones that survived, with the tests that passed, and the ones that tests
-/// killed, with those. `tests`: the ones that can notice them, where the engine
-/// knows.
+/// What a search found.
+pub struct Found {
+    /// With the tests that passed.
+    pub survived: Passed,
+    /// With the tests that failed.
+    pub killed: Passed,
+    /// Tests that fail with no mutant on: the search ended early, for another one
+    /// without them.
+    pub unsteady: BTreeSet<String>,
+}
+
+/// Tries `mutants` all at once, where that takes less than one at a time. `tests`:
+/// the ones that can notice them, where the engine knows.
 pub fn at_once(
     runner: &Runner,
     options: &Options,
     mutants: &[Alone],
     tests: Option<BTreeSet<String>>,
-) -> (Passed, Passed) {
+) -> Found {
     let mut ids: Vec<usize> = mutants.iter().map(|one| one.id).collect();
     // An expression that holds others goes after them: it keeps them all out.
     let size = |id: &usize| runner.reach.sites.get(id).map(|(_, code)| code.len());
@@ -95,6 +110,8 @@ pub fn at_once(
         guessed: HashSet::new(),
         reached: HashMap::new(),
         separate: Vec::new(),
+        asked: BTreeSet::new(),
+        unsteady: BTreeSet::new(),
         few: false,
         runs: AtomicUsize::new(0),
         told: 0,
@@ -123,7 +140,11 @@ pub fn at_once(
         killed.len(),
         search.runs.into_inner()
     );
-    (search.survived, killed)
+    Found {
+        survived: search.survived,
+        killed,
+        unsteady: search.unsteady,
+    }
 }
 
 impl Search<'_> {
@@ -147,9 +168,11 @@ impl Search<'_> {
     }
 
     /// `most`, but for loads that share a process: they are so quick that even one
-    /// mutant takes less here than in runs of its own.
+    /// mutant takes less here than in runs of its own. None once the search is over.
     fn fewest(&self, most: usize) -> usize {
-        if self.runner.engine.loads_share() {
+        if !self.unsteady.is_empty() {
+            usize::MAX
+        } else if self.runner.engine.loads_share() {
             1
         } else {
             most
@@ -235,6 +258,9 @@ impl Search<'_> {
         let mut parts = crowd::far_apart(&likely, self.reach(), APART);
         self.few = true;
         for _ in 0..TRIES {
+            if !self.unsteady.is_empty() {
+                return;
+            }
             let mut again = Vec::new();
             for (part, (results, files)) in self.decide(parts) {
                 if files.is_empty() {
@@ -286,14 +312,8 @@ impl Search<'_> {
         Some((results, files))
     }
 
-    /// The mutants of `open` that tests of `files` notice, after a run of all of
-    /// them with these `results`, and those that go on `separate` from the others.
-    fn noticed(
-        &mut self,
-        open: &[usize],
-        results: &TestResults,
-        files: &BTreeSet<String>,
-    ) -> HashSet<usize> {
+    /// Those of `files` that a search asks: the quickest.
+    fn searched(&self, files: &BTreeSet<String>) -> Vec<String> {
         let mut files: Vec<String> = files.iter().cloned().collect();
         let time = |file: &String| {
             let tests = self.reach().tests_of(std::slice::from_ref(file));
@@ -304,9 +324,25 @@ impl Search<'_> {
             true => MOST_FILES_SHARED,
             false => MOST_FILES,
         });
+        files
+    }
+
+    /// The mutants of `open` that tests of `files` notice, after a run of all of
+    /// them with these `results`, and those that go on `separate` from the others.
+    fn noticed(
+        &mut self,
+        open: &[usize],
+        results: &TestResults,
+        files: &BTreeSet<String>,
+    ) -> HashSet<usize> {
+        let files = self.searched(files);
+        let failed_in: BTreeSet<String> = files.iter().cloned().collect();
         let whole = |file: String| (file, open.to_vec());
         let mut loads: Vec<Load> = files.into_iter().map(whole).collect();
         self.note_reached(&loads);
+        if !self.unsteady.is_empty() {
+            return HashSet::new();
+        }
         loads = self.narrowed(loads);
         // All at once, to see which take effect there, then fewer and fewer.
         let mut tests = self.tests_in(&loads);
@@ -325,10 +361,41 @@ impl Search<'_> {
         if !rest.is_empty() {
             noticed.extend(self.alone(&rest, &tests));
         }
-        let separate = self.one_of_each([blocks, lost].concat(), &noticed, &tests);
+        let blocks = [blocks, lost].concat();
+        self.find_unsteady(not_explained(failed_in, &blocks, &noticed));
+        if !self.unsteady.is_empty() {
+            return noticed;
+        }
+        let separate = self.one_of_each(blocks, &noticed, &tests);
         noticed.extend(&separate);
         self.separate.extend(separate);
         noticed
+    }
+
+    /// Has `files`, which failed for no reason seen, run twice with no mutant on: a
+    /// test that fails both times is not steady. Each file is asked once.
+    fn find_unsteady(&mut self, mut files: BTreeSet<String>) {
+        files.retain(|file| self.asked.insert(file.clone()));
+        if files.is_empty() {
+            return;
+        }
+        let files: Vec<String> = files.into_iter().collect();
+        let mut failed = self.reach().tests_of(&files);
+        let tests = failed.clone();
+        for _ in 0..2 {
+            let tag = format!("b{}", self.next_run());
+            let clean = [together::NO_MUTANT];
+            let ran = crowd::run(self.runner, &clean, Some(&tests), &tag, false);
+            let outcome = ran.map(|ran| ran.outcome).unwrap_or_default();
+            failed.retain(|test| {
+                outcome.get(test) == Some(&false) && !self.reach().failing.contains(test)
+            });
+            if failed.is_empty() {
+                return;
+            }
+        }
+        debug!("together", "these fail with no mutant on: {failed:?}");
+        self.unsteady = failed;
     }
 
     /// One mutant of each combination that a file notices, of the `blocks` where
@@ -373,10 +440,15 @@ impl Search<'_> {
             .map(|file| (file.clone(), vec![together::NO_MUTANT]))
             .collect();
         let said = self.load(&new, Kind::Reach(&self.tests_in(&new)));
+        let mut failed = BTreeSet::new();
         for (file, _) in new {
+            if said.noticed(together::NO_MUTANT, &file, self.reach()) {
+                failed.insert(file.clone());
+            }
             let reached = said.reached(&file);
             self.reached.insert(file, reached);
         }
+        self.find_unsteady(failed);
     }
 
     /// The mutants of `loads` that their files can notice, where that is known.
@@ -628,6 +700,19 @@ fn once_each(blocks: &[Load]) -> Vec<Load> {
     loads
 }
 
+/// Those of `files` with no `noticed` mutant in their `blocks`.
+fn not_explained(
+    mut files: BTreeSet<String>,
+    blocks: &[Load],
+    noticed: &HashSet<usize>,
+) -> BTreeSet<String> {
+    let explained = |(_, ids): &&Load| ids.iter().any(|id| noticed.contains(id));
+    for (file, _) in blocks.iter().filter(explained) {
+        files.remove(file);
+    }
+    files
+}
+
 /// The mutants alone that [`once_each`] did not ask, of the `blocks` that have
 /// none of those it found to be `noticed`.
 fn unexplained(blocks: &[Load], noticed: &HashSet<usize>) -> Vec<Load> {
@@ -720,7 +805,7 @@ mod tests {
     use super::super::tests::options;
     use super::super::{Engine, Outcome, Pack, PackRun, Round, RunResult, SoloRun, TestRun};
     use super::*;
-    use crate::mutation::{exec, Budget, BuildError, FileMutants};
+    use crate::mutation::{exec, settle_modules, Budget, BuildError, FileMutants};
 
     fn results(tests: &[(&str, bool)], on: &[usize]) -> TestResults {
         let mut results = TestResults::of(tests.iter().map(|(t, p)| (t.to_string(), *p)).collect());
@@ -927,6 +1012,8 @@ mod tests {
         noticed: Vec<(Vec<usize>, String)>,
         /// Fails once by itself, in a run with this many mutants or fewer.
         flaky: Option<(String, usize)>,
+        /// Fails in every run, and in loads too or not.
+        unsteady: Option<(String, bool)>,
         failed: AtomicUsize,
         crowds: AtomicUsize,
         loads: AtomicUsize,
@@ -1002,7 +1089,13 @@ mod tests {
             self.crowds.fetch_add(1, Ordering::Relaxed);
             let all = || (0..10).flat_map(tests_in).collect();
             let tests = tests.cloned().unwrap_or_else(all);
-            Ok(Some((TestRun::Passed, self.run(on, &tests, stops))))
+            let mut ran = self.run(on, &tests, stops);
+            if let Some((test, _)) = &self.unsteady {
+                ran.outcome
+                    .entry(test.clone())
+                    .and_modify(|passed| *passed = false);
+            }
+            Ok(Some((TestRun::Passed, ran)))
         }
         fn load_alone(
             &self,
@@ -1019,11 +1112,15 @@ mod tests {
                 if let Kind::Reach(_) = kind {
                     let on: Vec<String> = (0..400).map(|id| format!("on\t{id}\t{file}")).collect();
                     said.extend(Loads::read(&on.join("\n")));
-                    continue;
                 }
                 let own = |test: &&String| file.starts_with(&test[..2]);
                 let tests = kind.tests().unwrap().iter().filter(own).cloned().collect();
-                let ran = self.run(ids, &tests, true);
+                let mut ran = self.run(ids, &tests, true);
+                if let Some((test, true)) = &self.unsteady {
+                    ran.outcome
+                        .entry(test.clone())
+                        .and_modify(|passed| *passed = false);
+                }
                 let passed = ran.outcome.values().all(|passed| *passed);
                 said.extend(Loads::of(ids, file, passed, &ran));
             }
@@ -1058,7 +1155,10 @@ mod tests {
         let ids: Vec<usize> = (0..400).collect();
         let (options, mut result) = (options("".as_ref()), RunResult::default());
         let mut killers = HashMap::new();
-        together::modules(world, &ids, &reach, &options, &mut result, &mut killers).unwrap();
+        let mut reach = std::borrow::Cow::Owned(reach);
+        settle_modules(world, &ids, &mut reach, &options, &mut result, &mut killers).unwrap();
+        let unsteady = world.unsteady.iter().map(|(test, _)| test.clone());
+        assert_eq!(reach.failing, unsteady.collect());
         assert_eq!(result.outcomes.len(), 400, "none needs a run of its own");
         let with = |outcome| {
             let own = result
@@ -1100,6 +1200,20 @@ mod tests {
         assert_eq!(killed_in(&world), BTreeSet::from([20]));
         let runs = world.crowds.load(Ordering::Relaxed);
         assert!(runs <= 12, "{runs} runs");
+    }
+
+    #[test]
+    fn a_test_that_fails_without_a_mutant_too_is_left_out() {
+        for in_loads in [true, false] {
+            let world = World {
+                noticed: vec![(vec![20], "f1t1".into()), (vec![300], "f6t0".into())],
+                unsteady: Some(("f4t2".into(), in_loads)),
+                ..World::default()
+            };
+            assert_eq!(killed_in(&world), BTreeSet::from([20, 300]));
+            let runs = world.crowds.load(Ordering::Relaxed);
+            assert!(runs <= 12, "{runs} runs");
+        }
     }
 
     #[test]

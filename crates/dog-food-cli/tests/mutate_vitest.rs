@@ -457,6 +457,50 @@ fn a_runner_that_ends_costs_the_other_mutants_no_run_of_their_own() {
     assert!(runs < 35, "{runs} test runs: {report}");
 }
 
+/// A test that fails with no mutant to blame, after it passed in the run without
+/// mutants, does not give each mutant of module code a run of its own.
+#[test]
+fn an_unsteady_test_costs_the_mutants_of_module_code_no_run_each() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-unsteady");
+    install(root);
+    remove_sample_code(root);
+    let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+    let import = "import { expect, it } from \"vitest\";\n";
+    let values: Vec<String> = (1..21).map(|n| format!("{n} * 3")).collect();
+    let code = format!("export const list = [{}];\n", values.join(", "));
+    write("src/list.ts", &code);
+    let list = "import { list } from \"../src/list\";\n\
+        it(\"lists\", () => expect(list[0]).toBe(3));\n";
+    write("tests/list.test.ts", &format!("{import}{list}"));
+    // The run without mutants comes first, and passes.
+    let unsteady = "import { existsSync, writeFileSync } from \"node:fs\";\n\
+        import { list } from \"../src/list\";\n\
+        const ranBefore = existsSync(\"ran-before\");\n\
+        writeFileSync(\"ran-before\", \"\");\n\
+        it(\"is not steady\", () => expect(ranBefore && list.length > 0).toBe(false));\n";
+    write("tests/unsteady.test.ts", &format!("{import}{unsteady}"));
+    write(
+        "vitest.config.mjs",
+        "export default { test: { isolate: false } };\n",
+    );
+    let (_, report) = run(root, &["src", "--min-complexity", "1", "--no-cache"]);
+    let count = |verdict: &str| {
+        let found = verdicts(&report);
+        found.iter().filter(|v| v.contains(verdict)).count()
+    };
+    assert_eq!(count("\"survived\""), 19, "{report}");
+    assert!(
+        report["notes"].to_string().contains("is not steady"),
+        "{report}"
+    );
+    let runs = report["timings"]["testRuns"].as_u64().unwrap();
+    assert!(runs < 20, "{runs} test runs: {report}");
+}
+
 /// Many survivors at once, with some among them that a test does notice in a
 /// new process: the verdicts are those of a run per mutant.
 #[test]

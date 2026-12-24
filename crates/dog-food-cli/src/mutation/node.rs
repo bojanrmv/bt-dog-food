@@ -844,18 +844,6 @@ impl NodeTests {
         Ok(())
     }
 
-    /// Which tests were found to need other test files.
-    fn fails_alone(&self) -> Option<String> {
-        let known = self.alone.lock().unwrap_or_else(PoisonError::into_inner);
-        let fail: BTreeSet<&String> = known.iter().filter(|t| !t.1).map(|t| t.0).collect();
-        (!fail.is_empty()).then(|| {
-            format!(
-                "{} tests fail without any mutant when only their file runs, so they kill no mutant: {fail:?}",
-                fail.len()
-            )
-        })
-    }
-
     /// Has these test files run whole from here on.
     fn run_whole<'f>(&self, files: impl Iterator<Item = &'f String>) {
         let mut whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1514,6 +1502,12 @@ impl Engine for NodeTests {
         self.repeats.load(Ordering::Relaxed)
     }
 
+    fn unsteady(&self) -> BTreeSet<String> {
+        let known = self.alone.lock().unwrap_or_else(PoisonError::into_inner);
+        let fail = known.iter().filter(|(_, sound)| !**sound);
+        fail.map(|(test, _)| test.clone()).collect()
+    }
+
     fn whole_files(&self) -> Option<BTreeSet<String>> {
         let whole = self.whole.lock().unwrap_or_else(PoisonError::into_inner);
         self.repeats_tests().then(|| whole.clone())
@@ -1789,7 +1783,6 @@ impl Engine for NodeTests {
                 )
             })
             .into_iter()
-            .chain(self.fails_alone())
             .collect()
     }
 
