@@ -37,6 +37,9 @@
 // folder in DGF_ALONE_TAKEN) and has that mutant on from the start. A line can
 // have several mutants ("1,2,3"), which are on together; then "on", the mutant
 // and the file say which of them took effect.
+// Where test files share a process, loads can too (DGF_LOADS_SHARE): every module
+// loads again for each. What a load leaves elsewhere stays, so dgf checks what
+// these say.
 // DGF_ALONE_SAID: "pass" or "fail", the mutant and the test, and "end", the
 // mutant and the file when the load came to its end. DGF_ALONE_TESTS: a JSON file
 // with the tests each mutant needs; one that is not there needs all of its files.
@@ -224,8 +227,22 @@ const only = control.DGF_ONLY && new Set(JSON.parse(readFileSync(control.DGF_ONL
 
 const failing = control.DGF_FAILING && new Set(JSON.parse(readFileSync(control.DGF_FAILING, 'utf8')));
 
+// Empties what a browser keeps for a page: with "isolate: false", test files share
+// it.
+function emptyStorage() {
+  if (!globalThis.document) return;
+  for (const name of ['localStorage', 'sessionStorage']) globalThis[name]?.clear?.();
+}
+
 // Skips the tests of a file that come after one a mutant failed.
 class Stopping extends Base {
+  // In a run that tries many mutants at once, what a test file stored would keep
+  // the next one from noticing its mutant.
+  onCollectStart(file) {
+    if (queues.size === 0) emptyStorage();
+    return super.onCollectStart?.(file);
+  }
+
   onBeforeRunTask(test) {
     if (test.file.dgfNoticed) test.mode = 'skip';
     return super.onBeforeRunTask?.(test);
@@ -295,10 +312,21 @@ function take(path) {
 class Alone extends Stopping {
   // The first thing that happens to a test file, before its imports.
   onCollectStart(file) {
-    // Not a process of its own: what ran before could hide the mutant.
-    if (globalThis.__dgfAlone === undefined) this.load = take(file.filepath);
+    const again = globalThis.__dgfAlone !== undefined;
+    // Test files that share a process anyway get modules of their own in it.
+    const shares = this.config.isolate === false;
+    if (again && shares) this.forget();
+    // Otherwise what ran before could hide the mutant.
+    this.load = again && !shares ? undefined : take(file.filepath);
     globalThis.__dgfAlone = this.load?.ids.join(',') ?? -1;
     return super.onCollectStart?.(file);
+  }
+
+  // Has every module load again, as in a new process, and with it the mutants.
+  forget() {
+    this.moduleRunner?.mocker?.reset?.();
+    vitest.vi.resetModules();
+    delete globalThis.__dgfState;
   }
 
   onCollected(files) {

@@ -6,7 +6,7 @@
 //! first in runs that keep neighbours apart: one mutant could hide another in
 //! the same expression or function.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::crowd::{self, Passed};
@@ -19,8 +19,10 @@ pub const FEWEST: usize = 8;
 const FEWEST_LEFT: usize = 4;
 /// Of these neighbours no two are on together in the runs that decide.
 const APART: usize = 4;
-/// How many of the test files that noticed something are searched at once.
+/// How many of the test files that noticed something are searched at once, and
+/// how many where a load costs no process.
 const MOST_FILES: usize = 6;
+const MOST_FILES_SHARED: usize = 16;
 /// How many mutants a load of a test file has when it looks for the one its
 /// tests notice.
 const BLOCK: usize = 8;
@@ -33,6 +35,10 @@ struct Search<'a> {
     survived: Passed,
     /// With the tests that failed when it was on alone.
     failed: Passed,
+    /// Passed while others were on, one of which could hide it.
+    likely: Vec<usize>,
+    /// The mutants a test file was loaded with to guess.
+    guessed: HashSet<(String, usize)>,
     runs: AtomicUsize,
 }
 
@@ -57,14 +63,24 @@ pub fn at_once(
         tests,
         survived: Passed::new(),
         failed: Passed::new(),
+        likely: Vec::new(),
+        guessed: HashSet::new(),
         runs: AtomicUsize::new(0),
     };
-    for mut group in crowd::apart(&ids, runner.reach, usize::MAX) {
+    let mut open = ids.clone();
+    while let Some(mut group) = crowd::apart(&open, runner.reach, usize::MAX)
+        .into_iter()
+        .next()
+    {
+        open.retain(|id| !group.contains(id));
         group.sort_unstable();
-        if group.len() >= FEWEST && search.pays(&group) {
+        if group.len() >= search.fewest(FEWEST) && search.pays(&group) {
             search.settle(group);
+            let noticed = search.guess(&open);
+            open.retain(|id| !noticed.contains(id));
         }
     }
+    search.keep_apart();
     let killed = search.killed();
     debug!(
         "together",
@@ -88,6 +104,16 @@ impl Search<'_> {
 
     fn of<'s>(&'s self, ids: &'s [usize]) -> impl Iterator<Item = &'s Alone> {
         self.mutants.iter().filter(|one| ids.contains(&one.id))
+    }
+
+    /// `most`, but for loads that share a process: they are so quick that even one
+    /// mutant takes less here than in runs of its own.
+    fn fewest(&self, most: usize) -> usize {
+        if self.runner.engine.loads_share() {
+            1
+        } else {
+            most
+        }
     }
 
     /// Where each test file has its own modules, a run of all takes a load of
@@ -124,13 +150,16 @@ impl Search<'_> {
     }
 
     fn settle(&mut self, mut open: Vec<usize>) {
-        while open.len() >= FEWEST_LEFT {
+        while open.len() >= self.fewest(FEWEST_LEFT) {
             // One of them stopped the run, or hung.
-            let Some((_, files)) = self.run(&open) else {
+            let Some((results, files)) = self.run(&open) else {
                 return self.settle_halves(&open);
             };
+            if files.is_empty() && open.len() == 1 {
+                return self.survived.extend(in_effect(&open, &results));
+            }
             if files.is_empty() {
-                return self.keep_apart(&open);
+                return self.likely.append(&mut open);
             }
             let noticed = self.noticed(&open, files);
             open.retain(|id| !noticed.contains(id));
@@ -142,16 +171,21 @@ impl Search<'_> {
     }
 
     fn settle_halves(&mut self, ids: &[usize]) {
+        // It gets a run of its own.
+        if ids.len() < 2 {
+            return;
+        }
         for first in 0..2 {
             self.settle(ids.iter().skip(first).step_by(2).copied().collect());
         }
     }
 
-    /// The runs that decide: `ids` survived together, and do so again with their
+    /// The runs that decide: those that passed together do so again with their
     /// neighbours off.
-    fn keep_apart(&mut self, ids: &[usize]) {
-        let part = |first: usize| ids.iter().skip(first).step_by(APART).copied().collect();
-        let parts: Vec<Vec<usize>> = (0..APART.min(ids.len())).map(part).collect();
+    fn keep_apart(&mut self) {
+        let mut likely = std::mem::take(&mut self.likely);
+        likely.sort_unstable();
+        let parts = crowd::far_apart(&likely, self.reach(), APART);
         let survivors = |part: &Vec<usize>| {
             let (results, files) = self.run(part)?;
             files.is_empty().then(|| in_effect(part, &results))
@@ -180,7 +214,10 @@ impl Search<'_> {
             self.runner.timeouts.limit(self.reach(), Some(&tests))
         };
         files.sort_by_cached_key(time);
-        files.truncate(MOST_FILES);
+        files.truncate(match self.runner.engine.loads_share() {
+            true => MOST_FILES_SHARED,
+            false => MOST_FILES,
+        });
         let needs = |file: &String| {
             let loading = self.of(open).filter(|one| one.files.contains(file));
             loading.map(|one| one.id).collect()
@@ -199,10 +236,50 @@ impl Search<'_> {
         loads = self.failed(&blocks);
         loads.extend::<Vec<Load>>(few);
         loads = loads.iter().flat_map(|load| split(load, 1)).collect();
-        // In one of the files each: the next round asks the others.
-        let mut asked = HashSet::new();
-        loads.retain(|(_, ids)| asked.insert(ids[0]));
-        let said = self.load(&loads);
+        // Where a load takes a process, in one of the files each: the next round
+        // asks the others.
+        if !self.runner.engine.loads_share() {
+            let mut asked = HashSet::new();
+            loads.retain(|(_, ids)| asked.insert(ids[0]));
+        }
+        self.alone(&loads)
+    }
+
+    /// The mutants of `ids` noticed by the test files that noticed others of the
+    /// same source file. Where a load costs little, that saves the runs that
+    /// would find them, one for each expression around another.
+    fn guess(&mut self, ids: &[usize]) -> HashSet<usize> {
+        if !self.runner.engine.loads_share() {
+            return HashSet::new();
+        }
+        let source = |id: &usize| self.reach().sites.get(id).map(|(file, _)| file);
+        let mut noticing: BTreeMap<&String, BTreeSet<String>> = BTreeMap::new();
+        for (id, tests) in &self.failed {
+            let files = tests.iter().filter_map(|test| self.reach().part_of(test));
+            if let Some(source) = source(id) {
+                noticing.entry(source).or_default().extend(files);
+            }
+        }
+        let files = |id: &usize| source(id).and_then(|source| noticing.get(source));
+        let pairs = ids.iter().flat_map(|id| {
+            files(id)
+                .into_iter()
+                .flatten()
+                .map(|file| (file.clone(), *id))
+        });
+        let pairs: BTreeSet<(String, usize)> =
+            pairs.filter(|pair| !self.guessed.contains(pair)).collect();
+        self.guessed.extend(pairs.iter().cloned());
+        let loads: Vec<Load> = pairs
+            .into_iter()
+            .map(|(file, id)| (file, vec![id]))
+            .collect();
+        self.alone(&loads)
+    }
+
+    /// The mutants of `loads`, which have one each, that tests noticed.
+    fn alone(&mut self, loads: &[Load]) -> HashSet<usize> {
+        let said = self.load(loads);
         let alone: HashSet<usize> = loads
             .iter()
             .filter(|(file, ids)| said.noticed(ids[0], file, self.reach()))
@@ -220,25 +297,51 @@ impl Search<'_> {
     /// The mutants whose tests failed, in test files that pass alone with no
     /// mutant on.
     fn killed(&self) -> Passed {
+        if self.runner.engine.loads_share() {
+            return self.killed_again();
+        }
         let part = |test: &String| self.reach().part_of(test);
         let parts: BTreeSet<String> = self.failed.values().flatten().filter_map(part).collect();
-        let clean = parts
-            .into_iter()
-            .map(|part| (part, vec![together::NO_MUTANT]));
-        let clean: Vec<Load> = clean.collect();
-        let said = self.load(&clean);
-        let fails = |part: &String| said.noticed(together::NO_MUTANT, part, self.reach());
-        let failing: BTreeSet<&String> = clean
-            .iter()
-            .map(|(part, _)| part)
-            .filter(|part| fails(part))
-            .collect();
-        let sound = |tests: &BTreeSet<String>| {
+        let clean = |part| (part, vec![together::NO_MUTANT]);
+        let clean: Vec<Load> = parts.into_iter().map(clean).collect();
+        let sound = self.passing(&self.load(&clean), &clean);
+        let killed = self.failed.iter().filter(|(_, tests)| {
             let mut parts = tests.iter().filter_map(part);
-            parts.all(|part| !failing.contains(&part))
-        };
-        let killed = self.failed.iter().filter(|(_, tests)| sound(tests));
+            parts.all(|part| sound.contains(&part))
+        });
         killed.map(|(id, tests)| (*id, tests.clone())).collect()
+    }
+
+    /// Where loads share a process, one can fail for what another left behind:
+    /// here a load with no mutant follows each. All of those have to pass, and the
+    /// mutant's test to fail again.
+    fn killed_again(&self) -> Passed {
+        let part = |test: &String| self.reach().part_of(test);
+        let file = |(id, tests): (&usize, &BTreeSet<String>)| {
+            tests.iter().find_map(part).map(|file| (file, *id))
+        };
+        let files: BTreeSet<(String, usize)> = self.failed.iter().filter_map(file).collect();
+        let both = |(file, id): (String, usize)| {
+            [id, together::NO_MUTANT].map(|id| (file.clone(), vec![id]))
+        };
+        let loads: Vec<Load> = files.into_iter().flat_map(both).collect();
+        let said = self.load(&loads);
+        let sound = self.passing(&said, &loads);
+        let again = |(id, tests): (&usize, &BTreeSet<String>)| {
+            let mut failed = said.failed_with(*id, &self.reach().failing);
+            failed.retain(|test| {
+                tests.contains(test) && part(test).is_some_and(|file| sound.contains(&file))
+            });
+            (!failed.is_empty()).then_some((*id, failed))
+        };
+        self.failed.iter().filter_map(again).collect()
+    }
+
+    /// The test files of `loads` that passed in every load with no mutant.
+    fn passing(&self, said: &Loads, loads: &[Load]) -> BTreeSet<String> {
+        let files = loads.iter().map(|(file, _)| file);
+        let passes = |file: &&String| !said.noticed(together::NO_MUTANT, file, self.reach());
+        files.filter(passes).cloned().collect()
     }
 
     /// The loads whose tests noticed something, with the mutants that took
