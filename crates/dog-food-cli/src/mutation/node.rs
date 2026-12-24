@@ -138,7 +138,7 @@ enum WarmStart {
 enum Slot {
     /// Not started; the first run, which runs every test, starts it.
     NotStarted,
-    /// Not started; a run that finds the others busy starts it.
+    /// Not started, or its runner ended; a run that finds the others busy starts it.
     Spare(Tries),
     Running(Warm),
     /// It could not serve: each run starts a test runner of its own.
@@ -379,7 +379,7 @@ impl NodeTests {
         run: &WarmRun,
         limit: Duration,
     ) -> Option<TestRun> {
-        match self.start_warm(slot, index, project, run, limit) {
+        match self.start_warm(slot, (index, None), project, run, limit) {
             WarmStart::Ran(status) => Some(status),
             WarmStart::BuildFailed => Some(TestRun::Failed),
             WarmStart::Refused => {
@@ -429,6 +429,8 @@ impl NodeTests {
             });
             return false;
         }
+        // It runs one test file first: the run without mutants has been.
+        let file = self.quickest.get().map_or("-", String::as_str);
         let folder = exec::runs_folder(&self.sandbox).join(format!("spare{index}"));
         let (report, log) = (folder.join("report.json"), folder.join("output.log"));
         let first = WarmRun {
@@ -443,7 +445,7 @@ impl NodeTests {
         };
         let started = std::fs::create_dir_all(&folder).is_ok()
             && matches!(
-                self.start_warm(slot, index, project, &first, SPARE_START),
+                self.start_warm(slot, (index, Some(file)), project, &first, SPARE_START),
                 WarmStart::Ran(_)
             );
         if !started {
@@ -452,17 +454,12 @@ impl NodeTests {
         started
     }
 
-    /// The one test file that runner `index` runs first, when it is a spare.
-    fn spare_file(&self, index: usize) -> Option<&str> {
-        let file = self.quickest.get().map_or("-", String::as_str);
-        (index > 0).then_some(file)
-    }
-
-    /// Starts the test runner to keep alive, which does its first run.
+    /// Starts the test runner to keep alive, number `index`, which does its first
+    /// run: of one test file, when it has one, whatever `run` says.
     fn start_warm(
         &self,
         slot: &mut Slot,
-        index: usize,
+        (index, file): (usize, Option<&str>),
         project: Option<&AngularProject>,
         run: &WarmRun,
         limit: Duration,
@@ -479,7 +476,7 @@ impl NodeTests {
             }
         };
         let mut command = self.warm_command(&server, project);
-        command.envs(self.spare_file(index).map(|file| ("DGF_SPARE", file)));
+        command.envs(file.map(|file| ("DGF_SPARE", file)));
         match Warm::start(command, &folder, self.jobs, run, limit) {
             Started::Ready(warm, status) => {
                 debug!(
@@ -1210,13 +1207,14 @@ fn run_warm(slot: &mut Slot, name: &str, run: &WarmRun, limit: Duration) -> Opti
     match ran {
         Ok(status) => {
             if stuck {
-                *slot = Slot::Cold;
+                *slot = Slot::Spare(Tries::default());
             }
             Some(status)
         }
         Err(reason) => {
             debug!("warm", "{name}: no longer kept alive: {reason}");
-            *slot = Slot::Cold;
+            // A new one takes no longer to start than a run that starts its own.
+            *slot = Slot::Spare(Tries::default());
             None
         }
     }
@@ -1379,6 +1377,66 @@ fn pack_results(
     }
 }
 
+impl NodeTests {
+    /// What came of `loads`, and those of them that never started.
+    fn load_once(
+        &self,
+        loads: &[Load],
+        reach: &Reach,
+        kind: together::Kind,
+        limit: Duration,
+        tag: &str,
+    ) -> Result<(Loads, Vec<Load>), String> {
+        let folder = fresh_folder(&self.sandbox, tag)?;
+        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        // Each load takes a line of the plan, by making its folder in `taken`.
+        let lines: String = loads
+            .iter()
+            .map(|(file, ids)| {
+                let ids: Vec<String> = ids.iter().map(usize::to_string).collect();
+                format!("{file}\t{}\n", ids.join(","))
+            })
+            .collect();
+        let ids = loads.iter().filter_map(|(_, ids)| ids.first());
+        let tests: HashMap<usize, &BTreeSet<String>> = ids
+            .filter_map(|id| Some((*id, together::needed(*id, reach)?)))
+            .collect();
+        std::fs::create_dir_all(path("taken"))
+            .and_then(|()| std::fs::write(path("alone.txt"), lines))
+            .and_then(|()| std::fs::write(path("tests.json"), serde_json::json!(tests).to_string()))
+            .and_then(|()| {
+                let failing = serde_json::json!(reach.failing).to_string();
+                std::fs::write(path("failing.json"), failing)
+            })
+            .map_err(|err| err.to_string())?;
+        let mut env = vec![
+            ("DGF_ALONE", path("alone.txt")),
+            ("DGF_ALONE_TAKEN", path("taken")),
+            ("DGF_ALONE_SAID", path("said.txt")),
+            ("DGF_ALONE_TESTS", path("tests.json")),
+            ("DGF_FAILING", path("failing.json")),
+            ("DGF_WHOLE", self.whole_list()),
+            blocked(reach.times.keys(), reach),
+        ];
+        if let together::Kind::Reach(_) = kind {
+            let reached = folder.join("reach");
+            std::fs::create_dir_all(&reached).map_err(|err| err.to_string())?;
+            env.push(("DGF_REACH", path("reach")));
+        }
+        if let Some(tests) = kind.tests() {
+            std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
+                .map_err(|err| err.to_string())?;
+            env.push((LOADS_SHARE, "1".to_string()));
+            env.push(("DGF_ONLY", path("only.json")));
+        }
+        let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();
+        self.run(&copies, &env, limit, &folder)?;
+        let said = std::fs::read_to_string(path("said.txt")).unwrap_or_default();
+        let lost = not_taken(loads, Path::new(&path("taken")));
+        Ok((Loads::read(&said), lost))
+    }
+}
+
 impl Engine for NodeTests {
     fn repeats_tests(&self) -> bool {
         self.repeats.load(Ordering::Relaxed)
@@ -1467,52 +1525,14 @@ impl Engine for NodeTests {
         limit: Duration,
         tag: &str,
     ) -> Result<Loads, String> {
-        let folder = fresh_folder(&self.sandbox, tag)?;
-        let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
-        // Each load takes a line of the plan, by making its folder in `taken`.
-        let lines: String = loads
-            .iter()
-            .map(|(file, ids)| {
-                let ids: Vec<String> = ids.iter().map(usize::to_string).collect();
-                format!("{file}\t{}\n", ids.join(","))
-            })
-            .collect();
-        let ids = loads.iter().filter_map(|(_, ids)| ids.first());
-        let tests: HashMap<usize, &BTreeSet<String>> = ids
-            .filter_map(|id| Some((*id, together::needed(*id, reach)?)))
-            .collect();
-        std::fs::create_dir_all(path("taken"))
-            .and_then(|()| std::fs::write(path("alone.txt"), lines))
-            .and_then(|()| std::fs::write(path("tests.json"), serde_json::json!(tests).to_string()))
-            .and_then(|()| {
-                let failing = serde_json::json!(reach.failing).to_string();
-                std::fs::write(path("failing.json"), failing)
-            })
-            .map_err(|err| err.to_string())?;
-        let mut env = vec![
-            ("DGF_ALONE", path("alone.txt")),
-            ("DGF_ALONE_TAKEN", path("taken")),
-            ("DGF_ALONE_SAID", path("said.txt")),
-            ("DGF_ALONE_TESTS", path("tests.json")),
-            ("DGF_FAILING", path("failing.json")),
-            ("DGF_WHOLE", self.whole_list()),
-            blocked(reach.times.keys(), reach),
-        ];
-        if let together::Kind::Reach(_) = kind {
-            let reached = folder.join("reach");
-            std::fs::create_dir_all(&reached).map_err(|err| err.to_string())?;
-            env.push(("DGF_REACH", path("reach")));
+        let (mut said, lost) = self.load_once(loads, reach, kind, limit, tag)?;
+        // Their process ended before their turn, or never started.
+        if !lost.is_empty() {
+            debug!("together", "{tag}: {} loads never started", lost.len());
+            let again = self.load_once(&lost, reach, kind, limit, &format!("{tag}-again"));
+            said.extend(again.map(|(said, _)| said).unwrap_or_default());
         }
-        if let Some(tests) = kind.tests() {
-            std::fs::write(path("only.json"), serde_json::json!(tests).to_string())
-                .map_err(|err| err.to_string())?;
-            env.push((LOADS_SHARE, "1".to_string()));
-            env.push(("DGF_ONLY", path("only.json")));
-        }
-        let copies: Vec<String> = loads.iter().map(|(file, _)| file.clone()).collect();
-        self.run(&copies, &env, limit, &folder)?;
-        let said = std::fs::read_to_string(path("said.txt")).unwrap_or_default();
-        Ok(Loads::read(&said))
+        Ok(said)
     }
 
     fn files_noticing(&self, mutant: usize, reach: &Reach) -> Vec<String> {
@@ -1700,6 +1720,14 @@ impl Engine for NodeTests {
     fn crash_reason(&self, tag: &str) -> Option<String> {
         exec::crash_reason(&exec::runs_folder(&self.sandbox).join(tag))
     }
+}
+
+/// The `loads` nothing took: each that starts makes a folder in `taken`, named after
+/// its place in the list.
+fn not_taken(loads: &[Load], taken: &Path) -> Vec<Load> {
+    let open = |(n, _): &(usize, &Load)| !taken.join(n.to_string()).exists();
+    let lost = loads.iter().enumerate().filter(open);
+    lost.map(|(_, load)| load.clone()).collect()
 }
 
 /// How much processor time a test process may use while it is blocked: twice what
@@ -2128,6 +2156,21 @@ mod tests {
                 Report::of(parsed, package, runner, &Names::default())
             })
         }
+    }
+
+    #[test]
+    fn loads_that_nothing_took_are_the_ones_that_never_started() {
+        let taken = tempfile::tempdir().unwrap();
+        let loads: Vec<Load> = (0..3)
+            .map(|id| ("a.test.ts".to_string(), vec![id]))
+            .collect();
+        std::fs::create_dir(taken.path().join("1")).unwrap();
+        assert_eq!(
+            not_taken(&loads, taken.path()),
+            [loads[0].clone(), loads[2].clone()]
+        );
+        let nothing = taken.path().join("no such folder");
+        assert_eq!(not_taken(&loads, &nothing), loads);
     }
 
     /// A report of tests that all live in `a.test.ts`.
