@@ -214,6 +214,36 @@ fn a_mocks_queued_value_does_not_reach_another_mutant() {
     assert!(runs(&many) * 3 < runs(&one), "{many}");
 }
 
+/// A mutant leaves something behind that makes a later test fail: that is not
+/// the doing of the mutant that is on in the later one.
+#[test]
+fn what_a_mutant_leaves_behind_kills_no_other() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-left-behind");
+    install(root);
+    remove_sample_code(root);
+    let code = "const kept = globalThis as { open?: number };\n\
+        export const open = (n: number): number => (kept.open ??= n * 2);\n\
+        export const area = (a: number, b: number): number => a * b + 4;\n";
+    let text = "import { expect, it } from \"vitest\";\n\
+        import { area, open } from \"../src/weak\";\n\
+        it(\"opens\", () => expect(open(3)).toBe(6));\n\
+        it(\"has an area\", () => {\n  \
+        expect(area(3, 5)).toBeTypeOf(\"number\");\n  \
+        expect((globalThis as { open?: number }).open ?? 6).toBe(6);\n});\n";
+    std::fs::write(root.join("src/weak.ts"), code).unwrap();
+    std::fs::write(root.join("tests/weak.test.ts"), text).unwrap();
+    let args = ["src/weak.ts", "--min-complexity", "1", "--no-cache"];
+    let (_, many) = run(root, &args);
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    assert_eq!(verdicts(&many), verdicts(&one));
+    assert_eq!(outcome(&many, "area", 3, "* -> /"), "survived", "{many}");
+    assert_eq!(outcome(&many, "open", 2, "* -> /"), "killed", "{many}");
+}
+
 /// Many survivors at once, with some among them that a test does notice in a
 /// new process: the verdicts are those of a run per mutant.
 #[test]
