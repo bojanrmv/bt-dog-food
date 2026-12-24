@@ -21,8 +21,9 @@ function row(test) {
   for (let parent = test.parent; parent && parent.type === 'suite'; parent = parent.parent) {
     ancestorTitles.unshift(parent.name);
   }
-  const state = test.result().state;
-  return { ancestorTitles, title: test.name, status: state, duration: test.diagnostic()?.duration };
+  const { state, errors = [] } = test.result();
+  const failureMessages = errors.map((error) => error.stack || error.message);
+  return { ancestorTitles, title: test.name, status: state, duration: test.diagnostic()?.duration, failureMessages };
 }
 
 // What a test file takes before its first test, in milliseconds.

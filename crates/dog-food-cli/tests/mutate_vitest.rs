@@ -244,6 +244,63 @@ fn what_a_mutant_leaves_behind_kills_no_other() {
     assert_eq!(outcome(&many, "open", 2, "* -> /"), "killed", "{many}");
 }
 
+/// A test that fails as the first of its process, whatever is on, kills no mutant
+/// it cannot see, and still kills the others.
+#[test]
+fn a_test_that_fails_only_at_first_kills_nothing_by_that() {
+    let Some(report) = report_of_unsteady("vitest-first", "!seen.warm") else {
+        return;
+    };
+    assert_eq!(outcome(&report, "twice", 2, "* -> /"), "killed", "{report}");
+}
+
+/// A test that passes only where another test file ran before in its process kills
+/// nothing when it runs without that one, and a note says so.
+#[test]
+fn a_test_that_needs_another_file_kills_nothing_without_it() {
+    let Some(report) = report_of_unsteady("vitest-lone", "true") else {
+        return;
+    };
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("when only their file runs"), "{report}");
+}
+
+/// The report on two functions, after a run without mutants in which their test
+/// passed. It fails later where `cold` holds, `seen.warm` being whether it ran
+/// before in the process. It cannot see the mutants of `area`: they survive.
+fn report_of_unsteady(name: &str, cold: &str) -> Option<serde_json::Value> {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return None;
+    }
+    let root = &repository_of(SAMPLE, name);
+    install(root);
+    remove_sample_code(root);
+    let code = "export const area = (a: number, b: number): number => a * b + 4;\n\
+        export const twice = (n: number): number => n * 2;\n";
+    // The run without mutants comes first, and passes.
+    let text = "import { existsSync, writeFileSync } from \"node:fs\";\n\
+        const ranBefore = existsSync(\"ran-before\");\n\
+        import { expect, it } from \"vitest\";\n\
+        import { area, twice } from \"../src/weak\";\n\
+        const seen = globalThis as { warm?: boolean };\n\
+        it(\"needs a warm process\", () => {\n  \
+        const cold = ranBefore && COLD;\n  \
+        seen.warm = true;\n  \
+        writeFileSync(\"ran-before\", \"\");\n  \
+        expect(area(3, 5)).toBeTypeOf(\"number\");\n  \
+        expect(twice(cold ? 0 : 3)).toBe(6);\n});\n";
+    std::fs::write(root.join("src/weak.ts"), code).unwrap();
+    let text = text.replace("COLD", cold);
+    std::fs::write(root.join("tests/weak.test.ts"), text).unwrap();
+    let (_, report) = run(root, &["src", "--min-complexity", "1", "--no-cache"]);
+    for change in ["* -> /", "+ -> -"] {
+        let found = outcome(&report, "area", 1, change);
+        assert_eq!(found, "survived", "{report}");
+    }
+    Some(report)
+}
+
 /// A loop that a mutant outside it makes endless blocks its test process: that
 /// one ends by itself, and the mutants of the other tests are none the worse.
 #[test]

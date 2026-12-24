@@ -2542,10 +2542,18 @@ impl<'a> Runner<'a> {
 
     fn pack(&self, pack: &Pack, tag: &str, heard: &Heard) -> Result<Ran<PackRun>, String> {
         let tests: BTreeSet<String> = pack.plan.iter().map(|(t, _)| t.clone()).collect();
+        // A test whose first attempt fails runs twice more.
+        let checks = match self.engine.repeats_tests() {
+            true => tests
+                .iter()
+                .map(|t| attempts::one_more(t, self.reach))
+                .sum(),
+            false => Duration::ZERO,
+        };
         self.within_budget(
             self.timeouts
                 .limit_in(self.reach, Some(&tests), self.engine.whole_files().as_ref())
-                + pack.repeats.mul_f64(self.timeouts.factor),
+                + (pack.repeats + checks).mul_f64(self.timeouts.factor),
             |limit| {
                 self.engine
                     .pack_telling(pack, self.reach, limit, tag, heard)
