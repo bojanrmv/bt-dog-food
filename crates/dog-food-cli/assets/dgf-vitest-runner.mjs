@@ -46,13 +46,47 @@
 // DGF_ALONE_SAID: "pass" or "fail", the mutant and the test, and "end", the
 // mutant and the file when the load came to its end. DGF_ALONE_TESTS: a JSON file
 // with the tests each mutant needs; one that is not there needs all of its files.
+//
+// DGF_BLOCKED: how much processor time, in ms, this process may use while its event
+// loop stands still. A mutant that makes a loop endless blocks everything, Vitest's
+// own time limits too; after that time the process ends itself ("stuck" and its id in
+// DGF_ATTEMPTED), and the run goes on without it.
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { isMainThread, Worker } from 'node:worker_threads';
 import * as vitest from 'vitest';
 
 const olderVitest = 'vitest/runners';
 const Base = vitest.TestRunner ?? (await import(/* @vite-ignore */ olderVitest)).VitestTestRunner;
 
 const control = JSON.parse(readFileSync(process.env.DGF_CONTROL, 'utf8'));
+// Runs in a thread of its own, which a blocked event loop does not stop.
+const WATCH = `
+  const { workerData } = require('node:worker_threads');
+  const { beats, most, log } = workerData;
+  let last = -1;
+  let before = process.cpuUsage();
+  setInterval(() => {
+    const now = process.cpuUsage();
+    const beat = Atomics.load(beats, 0);
+    if (beat !== last) {
+      last = beat;
+      before = now;
+    } else if (now.user + now.system - before.user - before.system > most * 1000) {
+      if (log) require('node:fs').appendFileSync(log, 'stuck\\t' + process.pid + '\\n');
+      process.kill(process.pid, 'SIGKILL');
+    }
+  }, 200);
+`;
+
+// Not where tests run in threads: ending the process would end Vitest.
+if (control.DGF_BLOCKED && isMainThread && process.send && !globalThis.__dgfWatched) {
+  globalThis.__dgfWatched = true;
+  const beats = new Int32Array(new SharedArrayBuffer(4));
+  setInterval(() => Atomics.add(beats, 0, 1), 100).unref();
+  const workerData = { beats, most: Number(control.DGF_BLOCKED), log: control.DGF_ATTEMPTED };
+  new Worker(WATCH, { eval: true, execArgv: [], workerData }).unref();
+}
+
 // What the switches read: each running test's mutant, and how often it may reach it.
 const on = (globalThis.__dgfPlan ??= new Map());
 const limits = (globalThis.__dgfLimits ??= new Map());

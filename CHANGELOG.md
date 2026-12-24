@@ -15,6 +15,7 @@ Faster:
 - `dgf mutate --run` on C# with xUnit v2, NUnit and MSTest: mutants in code that runs once per process (static constructors, lazy caches) are tried all at once when there are many of them. Each took a new process and every test.
 - `dgf mutate --run` on Angular: a mutant that leaves out a constructor's statement no longer changes the type of a property that has none written down (`readonly page;`). The component's template then did not compile, the error named no mutant, and dgf built the tests again and again, with half of the mutants each time, to find the cause.
 - `dgf mutate --run` with `ng test`, and with Vitest 3 or later and `isolate: false`: the loads that find out which of many mutants a test noticed leave out the slowest tests of a file, unless one of those noticed something. A kill is checked with the quickest test that failed.
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a test process that a mutant's endless loop blocks ends by itself after a few seconds of processor time, and the run goes on without it. The whole run waited for its time limit, which can be more than a minute where it has many tests.
 
 Changed:
 

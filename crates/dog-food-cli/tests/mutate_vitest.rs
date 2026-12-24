@@ -244,6 +244,48 @@ fn what_a_mutant_leaves_behind_kills_no_other() {
     assert_eq!(outcome(&many, "open", 2, "* -> /"), "killed", "{many}");
 }
 
+/// A loop that a mutant outside it makes endless blocks its test process: that
+/// one ends by itself, and the mutants of the other tests are none the worse.
+#[test]
+fn an_endless_loop_costs_only_its_own_process() {
+    if !has_tools() {
+        eprintln!("skipped: needs git, node and npm (or DGF_SKIP_E2E is set)");
+        return;
+    }
+    let root = &repository_of(SAMPLE, "vitest-endless");
+    install(root);
+    remove_sample_code(root);
+    let code = "export const walk = (n: number): number => {\n  \
+        const step = n * 0 + 1;\n  \
+        let at = 0;\n  \
+        while (at < 10) at += step;\n  \
+        return at;\n};\n\
+        export const area = (a: number, b: number): number => a * b + 4;\n";
+    let walk = "import { expect, it } from \"vitest\";\n\
+        import { walk } from \"../src/weak\";\n\
+        it(\"walks\", () => expect(walk(3)).toBe(10));\n";
+    let area = "import { expect, it } from \"vitest\";\n\
+        import { area } from \"../src/weak\";\n\
+        it(\"has an area\", () => expect(area(3, 5)).toBe(19));\n";
+    std::fs::write(root.join("src/weak.ts"), code).unwrap();
+    std::fs::write(root.join("tests/walk.test.ts"), walk).unwrap();
+    std::fs::write(root.join("tests/area.test.ts"), area).unwrap();
+    let args = ["src/weak.ts", "--min-complexity", "1", "--no-cache"];
+    // The run itself may take far longer than a blocked process may.
+    let (_, report) = run(root, &[&args[..], &["--timeout-ms", "20000"]].concat());
+    let mut log = std::ffi::OsString::from(report["sandboxes"][0].as_str().unwrap());
+    log.push(".runs");
+    let log = std::fs::read_to_string(Path::new(&log).join("dgf-mutate.log")).unwrap();
+    assert!(
+        log.contains("p0: a test process blocked by an endless loop ended"),
+        "{log}"
+    );
+    assert_eq!(outcome(&report, "walk", 2, "+ -> -"), "timeout", "{report}");
+    assert_eq!(outcome(&report, "area", 7, "* -> /"), "killed", "{report}");
+    let (_, one) = run(root, &[&args[..], &["--no-mix"]].concat());
+    assert_eq!(verdicts(&report), verdicts(&one));
+}
+
 /// Many survivors at once, with some among them that a test does notice in a
 /// new process: the verdicts are those of a run per mutant.
 #[test]
