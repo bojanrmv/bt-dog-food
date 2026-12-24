@@ -685,6 +685,12 @@ pub fn schemata_typed(
 /// gets, that is always true: the copy of a body that runs is on its side.
 pub const TYPED_SWITCH: &str = "__dgfRuns";
 
+/// The name of the function in that helper that says it never returns, and does:
+/// after it the compiler takes nothing from the mutated branch of a statement, so
+/// a property without a type that a constructor assigns keeps the type of the
+/// assignment when a mutant leaves it out.
+const TYPED_END: &str = "__dgfEnd";
+
 /// A function body that keeps its type (see [`pins`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pin {
@@ -1055,12 +1061,14 @@ impl Rewrite<'_> {
         );
         let mutated = self.on_lines(m, start, copy);
         if m.statement {
-            let end_of_function = if self.tails.contains(&(start, end)) {
-                ";return undefined as never;"
+            let end = if self.tails.contains(&(start, end)) {
+                ";return undefined as never;".to_string()
+            } else if self.typed {
+                format!(";{TYPED_END}();")
             } else {
-                ""
+                String::new()
             };
-            format!("{{if ({switch}) {{{mutated}{end_of_function}}} else {{{text}}}}}")
+            format!("{{if ({switch}) {{{mutated}{end}}} else {{{text}}}}}")
         } else {
             let cast = if self.typed { " as never" } else { "" };
             format!("({switch} ? ({mutated}){cast} : ({text}))")
@@ -1366,6 +1374,18 @@ class K {
         // JavaScript has no types to keep.
         let plain = schemata(src, Language::TypeScript, &refs, &|id| format!("s{id}"));
         assert!(!plain.contains("return undefined as never"));
+    }
+
+    #[test]
+    fn a_statement_left_out_changes_no_type() {
+        let src = "class A {\n  readonly page;\n  constructor(n: number) {\n    \
+            this.page = of(n);\n  }\n}\n";
+        let text = typed(src);
+        assert!(text.contains("{if (s0) {{};__dgfEnd();} else {{"), "{text}");
+        let found = mutate(src, Language::TypeScript, &Settings::default()).unwrap();
+        let refs: Vec<&Mutant> = found.mutants.iter().collect();
+        let plain = schemata(src, Language::TypeScript, &refs, &|id| format!("s{id}"));
+        assert!(!plain.contains("__dgfEnd"), "{plain}");
     }
 
     /// The TypeScript file `src` with every mutant switched in as `s<id>`.

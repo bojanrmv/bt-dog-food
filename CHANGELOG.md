@@ -13,6 +13,7 @@ Faster:
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: tests that queue a mock's next value (`mockReturnValueOnce` and the like) share test runs like all others. Each took one mutant per run, with a load of its test file every time. A test without a mutant in between uses up what a mutant left in the queue.
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: mutants that are likely to survive are confirmed all at once, in one run with all of them on, where each took a load of its test files. When a test fails, the mutants it reaches go on in smaller groups or alone. Mutants in code that runs while modules load are tried all at once too, and only the test files that notice something load again to find out which mutant it was. With `ng test` and `isolate: false`, each of those took a run with every test; now the test files that load again share a process too, with all modules loaded anew each time, so a load takes a fraction of a second.
 - `dgf mutate --run` on C# with xUnit v2, NUnit and MSTest: mutants in code that runs once per process (static constructors, lazy caches) are tried all at once when there are many of them. Each took a new process and every test.
+- `dgf mutate --run` on Angular: a mutant that leaves out a constructor's statement no longer changes the type of a property that has none written down (`readonly page;`). The component's template then did not compile, the error named no mutant, and dgf built the tests again and again, with half of the mutants each time, to find the cause.
 
 Changed:
 
