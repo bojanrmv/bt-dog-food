@@ -14,6 +14,10 @@ Changed:
 
 - `dgf mutate --run` saves results while it runs, about once a minute and after each language. A run that is stopped from outside, or a machine that restarts, loses only the last minutes: the same command goes on from there. They were saved only at the end.
 
+Fixed:
+
+- `dgf mutate --run`: a mutant counts as *timeout* only when it ran out of time twice. One run was enough when a processor was free meanwhile, although a test process that had just started, or a slow file, lock or database, could be the reason; such a mutant counted as detected and could hide a missing test. A new C# test process also runs one quick test without a mutant first, so that its start no longer counts against the mutants. Some *timeout* results become *survived* or *killed*.
+
 ## 0.1.11
 
 Faster:
