@@ -15,6 +15,7 @@
 //! whose test did not end goes before the packs: its run is likely the longest
 //! there is, and started last it would be all that is left to wait for.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -27,7 +28,7 @@ use super::worker::Quiet;
 use super::{
     most_cut_short, next_tests, pack, pack_verdict, progress, resolve, settle_survivors, solo_done,
     Engine, Killers, Options, Pack, PackRun, PackVerdict, Ran, Reach, Resolved, RunResult, Runner,
-    Solo, SoloRun, TestResults, PACK_TESTS,
+    Solo, SoloRun, TestResults, Timeouts, PACK_TESTS,
 };
 
 /// A test that takes this much longer than twice its normal time may never end.
@@ -99,6 +100,9 @@ struct Queue<'a> {
     alone: bool,
     /// Those of them whose test did not end.
     endless: BTreeSet<usize>,
+    timeouts: Timeouts,
+    /// How long a run alone may take, for the mutants asked about so far.
+    alone_takes: HashMap<usize, Duration>,
     /// How often each mutant's pack was cut short.
     cut: HashMap<usize, u32>,
     /// Tests that carry one mutant per run.
@@ -131,7 +135,7 @@ pub fn run(
         "{} mutants are reached by tests: first one test each, {places} test runs at a time",
         reached.len()
     ));
-    let runner = Runner::new(engine, reach, options)?;
+    let runner = Runner::new(engine, reach, options);
     let (outside, ready): (Vec<usize>, Vec<usize>) =
         reached.iter().partition(|id| reach.outside.contains(id));
     let alone = engine.shares_fixtures(reach);
@@ -145,6 +149,8 @@ pub fn run(
         running: HashMap::new(),
         alone: !engine.confirms_together() && places == options.jobs.max(1),
         endless: BTreeSet::new(),
+        timeouts: options.timeouts,
+        alone_takes: HashMap::new(),
         cut: HashMap::new(),
         shares: alone.is_some(),
         shared: BTreeSet::new(),
@@ -276,8 +282,22 @@ impl Queue<'_> {
         Some(Job::Pack(pack, wanted))
     }
 
+    /// The mutant whose run alone takes longest: started last, it would be all
+    /// that is left to wait for.
     fn next_alone(&mut self) -> Option<Job> {
-        let id = self.left.solo.first().filter(|_| self.alone).copied()?;
+        if !self.alone {
+            return None;
+        }
+        let (timeouts, reach) = (self.timeouts, self.reach);
+        let mut longest = None;
+        for &id in &self.left.solo {
+            let takes = *self
+                .alone_takes
+                .entry(id)
+                .or_insert_with(|| timeouts.limit_alone(reach, id));
+            longest = longest.max(Some((takes, Reverse(id))));
+        }
+        let (_, Reverse(id)) = longest?;
         Some(self.run_alone(id))
     }
 
@@ -518,6 +538,8 @@ mod tests {
             running: HashMap::from([(0, running)]),
             alone: true,
             endless: BTreeSet::new(),
+            timeouts: Timeouts::default(),
+            alone_takes: HashMap::new(),
             cut: HashMap::new(),
             shares: false,
             shared: BTreeSet::new(),
@@ -570,6 +592,20 @@ mod tests {
         let (went, stayed, left) = go_on_after(&results, Duration::from_secs(2));
         assert_eq!((went, stayed), (vec![1, 4], vec![2, 3]));
         assert_eq!(left.solo, BTreeSet::from([3]));
+    }
+
+    #[test]
+    fn the_longest_run_alone_starts_first() {
+        let order = with_pack(|queue| {
+            // C takes longest, then B, then A.
+            queue.left.solo = BTreeSet::from([1, 2, 3]);
+            let next = || match queue.next_alone()? {
+                Job::Alone(solo) => Some(solo.id),
+                Job::Pack(..) => None,
+            };
+            std::iter::from_fn(next).collect::<Vec<_>>()
+        });
+        assert_eq!(order, [3, 2, 1]);
     }
 
     #[test]

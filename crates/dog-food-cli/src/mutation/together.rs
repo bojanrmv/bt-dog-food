@@ -156,7 +156,7 @@ pub fn confirm(
     if !engine.confirms_together() {
         return Ok(confirmed);
     }
-    let runner = Runner::new(engine, reach, options)?;
+    let runner = Runner::new(engine, reach, options);
     let alone = |id: &usize| Alone::of(*id, engine, reach, &options.timeouts);
     let groups = groups(survivors.iter().map(alone).collect(), options);
     for (n, group) in groups.iter().enumerate() {
@@ -205,7 +205,7 @@ pub fn modules(
     if options.no_mix || !engine.loads_apart() {
         return Ok(BTreeSet::new());
     }
-    let runner = Runner::new(engine, reach, options)?;
+    let runner = Runner::new(engine, reach, options);
     let known: Vec<Alone> = solo
         .iter()
         .filter(|id| reach.outside.contains(id))
