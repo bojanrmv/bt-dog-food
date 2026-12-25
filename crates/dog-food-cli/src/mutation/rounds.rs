@@ -6,8 +6,8 @@
 //!
 //! A mutant survives once each of its tests passed in such a run, in a new process
 //! and with the mutant in effect. Those of one test file have to pass in the same
-//! run: what the mutant leaves behind in one test can make the next fail. Mutants close to each other in the code are never
-//! on together: one could hide the other.
+//! run: what the mutant leaves behind in one test can make the next fail. Mutants
+//! close to each other in the code are never on together: one could hide the other.
 
 use std::collections::{BTreeSet, HashMap};
 
