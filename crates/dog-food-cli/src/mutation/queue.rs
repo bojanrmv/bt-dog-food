@@ -38,6 +38,21 @@ const LATE: Duration = Duration::from_secs(1);
 /// not worth waiting for.
 const STUCK: Duration = Duration::from_secs(2);
 
+/// A mutant that passed this many tests here most likely survives the others.
+/// Where one run can have many such mutants on, they go there next.
+const LIKELY: usize = 7;
+/// From so many mutants on: fewer are done with their other tests here about as
+/// soon as the runs with many on would be.
+const MANY: usize = 2000;
+
+/// The mutants the queue starts with, and the tests they passed before.
+pub struct Start<'a> {
+    pub reached: &'a [usize],
+    pub tried: HashMap<usize, BTreeSet<String>>,
+    /// Whether those that likely survive leave before they tried every test.
+    pub early: bool,
+}
+
 /// What the queue left: the mutants for solo runs (each once), those of
 /// them that need a fresh process, those that only have to be confirmed as
 /// survivors, and per mutant the tests that ran and passed.
@@ -49,6 +64,8 @@ pub struct Packed {
     pub stuck: BTreeSet<usize>,
     pub survivors: Vec<usize>,
     pub tried: HashMap<usize, BTreeSet<String>>,
+    /// Whether survivors left before they tried every test.
+    pub early: bool,
 }
 
 /// What takes a place.
@@ -117,6 +134,9 @@ struct Queue<'a> {
     left: Packed,
     /// How much a pack may hold.
     room: Room,
+    /// How many tests each mutant had passed at the start, where those that pass
+    /// a few more leave the queue.
+    enough: Option<HashMap<usize, usize>>,
 }
 
 /// Runs the reached mutants in packs until each is killed, has passed every
@@ -132,11 +152,35 @@ pub fn run(
     killers: &mut Killers,
     keep: &mut Keep,
 ) -> Result<Packed, String> {
-    let places = engine.places(options.jobs).max(1);
     progress(&format!(
-        "{} mutants are reached by tests: first one test each, {places} test runs at a time",
-        reached.len()
+        "{} mutants are reached by tests: first one test each, {} test runs at a time",
+        reached.len(),
+        engine.places(options.jobs).max(1)
     ));
+    let start = Start {
+        reached,
+        tried: HashMap::new(),
+        early: engine.confirms_together() && reached.len() >= MANY,
+    };
+    go_on(engine, start, reach, options, result, killers, keep)
+}
+
+/// As [`run`], for mutants that passed some tests.
+pub fn go_on(
+    engine: &dyn Engine,
+    start: Start,
+    reach: &Reach,
+    options: &Options,
+    result: &mut RunResult,
+    killers: &mut Killers,
+    keep: &mut Keep,
+) -> Result<Packed, String> {
+    let places = engine.places(options.jobs).max(1);
+    let Start {
+        reached,
+        tried,
+        early,
+    } = start;
     let runner = Runner::new(engine, reach, options);
     let (outside, ready): (Vec<usize>, Vec<usize>) =
         reached.iter().partition(|id| reach.outside.contains(id));
@@ -161,8 +205,14 @@ pub fn run(
         shared: BTreeSet::new(),
         single: alone.unwrap_or_default(),
         room: room(engine, options.jobs),
+        enough: early.then(|| {
+            let passed = |(id, tests): (&usize, &BTreeSet<String>)| (*id, tests.len());
+            tried.iter().map(passed).collect()
+        }),
         left: Packed {
             solo: outside.into_iter().collect(),
+            tried,
+            early,
             ..Packed::default()
         },
     };
@@ -322,13 +372,22 @@ impl Queue<'_> {
     /// untried test left passed them all: a survivor.
     fn fill(&mut self) {
         let ready = std::mem::take(&mut self.ready);
+        let (mut done, ready): (Vec<usize>, _) =
+            ready.into_iter().partition(|id| self.likely_survives(*id));
         let (first, later) = self.first_timers(ready);
-        let mut done = self.pack_next(&first, 1, self.shares);
+        done.extend(self.pack_next(&first, 1, self.shares));
         // Two tests for those whose pass did not count: that test again, and another one.
         done.extend(self.pack_next(&later, if self.shares { 2 } else { 1 }, false));
         let confirm = settle_survivors(self.engine, done, self.result);
         self.left.solo.extend(&confirm);
         self.left.survivors.extend(confirm);
+    }
+
+    fn likely_survives(&self, id: usize) -> bool {
+        let passed = self.left.tried.get(&id).map_or(0, BTreeSet::len);
+        self.enough
+            .as_ref()
+            .is_some_and(|before| passed >= before.get(&id).copied().unwrap_or_default() + LIKELY)
     }
 
     /// The mutants that may share fixtures: a pass there does not count, so it is only worth it for their first test, which kills most.
@@ -552,6 +611,7 @@ mod tests {
             shared: BTreeSet::new(),
             single: BTreeSet::new(),
             room: room(&fake, 1),
+            enough: None,
             left: Packed::default(),
         })
     }

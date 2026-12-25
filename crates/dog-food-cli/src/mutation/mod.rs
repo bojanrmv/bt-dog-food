@@ -31,6 +31,7 @@ mod node;
 pub mod priority;
 pub mod projects;
 mod queue;
+mod rounds;
 mod sandbox;
 mod scope;
 mod together;
@@ -2146,13 +2147,7 @@ fn test_mutants(
     }
     record_reach(&reached, reach, result);
     let mut killers = HashMap::new();
-    let Packed {
-        mut solo,
-        mut fresh,
-        stuck,
-        survivors,
-        tried,
-    } = if options.no_mix {
+    let mut packed = if options.no_mix {
         Packed {
             solo: reached.iter().copied().collect(),
             ..Packed::default()
@@ -2160,6 +2155,23 @@ fn test_mutants(
     } else {
         queue::run(engine, &reached, reach, options, result, &mut killers, keep)?
     };
+    rounds::settle(
+        engine,
+        &mut packed,
+        reach,
+        options,
+        result,
+        &mut killers,
+        keep,
+    )?;
+    let Packed {
+        mut solo,
+        mut fresh,
+        stuck,
+        survivors,
+        tried,
+        ..
+    } = packed;
     let confirmed = together::confirm(engine, &survivors, reach, options, result)?;
     keep(result, &killers);
     solo.retain(|id| !confirmed.contains(id));
