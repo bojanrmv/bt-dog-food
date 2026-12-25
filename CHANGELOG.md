@@ -4,6 +4,10 @@ What each version changed for people who use `dgf`. A version is not released wi
 
 ## 0.1.13
 
+Faster:
+
+- `dgf mutate --run` with Vitest 3 or later, and with `ng test`, where many mutants are in code that runs while modules load: a test that passed in the run without mutants and later fails with no mutant to blame no longer gives each of these mutants a run of its own with every test. Its file runs twice with no mutant on; when it fails both times, it is left out, and a note names it.
+
 Fixed:
 
 - `dgf mutate --run` with Vitest 3 or later, and with `ng test`: a mutant no longer counts as killed by a test that fails now and then as the first of its process, or that passes only after another test file ran in the same process. A test's first failure counts when it passes without the mutant and fails with it again. A test that fails when only its file runs kills nothing, and a note names it. Verdicts of such mutants no longer change from run to run.
